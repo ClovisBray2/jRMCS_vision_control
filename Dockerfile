@@ -70,52 +70,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cp -a "/tmp/mvs-src/lib/${arch_dir}/." "/opt/mvs-usb3-core/lib/${arch_dir}/"; \
     cp -a /tmp/mvs-src/include/. /opt/mvs-usb3-core/include/; \
     rm -f "/opt/mvs-usb3-core/lib/${arch_dir}/libusb-1.0.so.0"; \
-    case "${TARGETARCH}" in \
-        amd64) \
-            rm -f \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libCLAllSerial_gcc485_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libCLProtocol_gcc485_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libCLSerCOM.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libCLSerHvc.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libGCBase_gcc485_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libGenCP_gcc485_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/liblog4cpp_gcc485_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libLog_gcc485_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMvCameraControlWrapper.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMvCameraControlWrapper.so.4.7.0.1" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMvCamLVision.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMvCamLVision.so.4.7.0.3" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMVGigEVisionSDK.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMVGigEVisionSDK.so.4.7.1.1" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMVFGControl.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMvProducerVIR.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMvLCProducer.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/MvLCProducer.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/MvProducerGEV.cti" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/MvFGProducerCML.cti" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/MvFGProducerCXP.cti" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/MvFGProducerGEV.cti" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/MvFGProducerXoF.cti"; \
-            ;; \
-        arm64) \
-            rm -f \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libCLAllSerial_gcc494_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libCLProtocol_gcc494_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libCLSerCOM.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libGCBase_gcc494_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libGenCP_gcc494_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/liblog4cpp_gcc494_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libLog_gcc494_v3_0.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMvCameraControlWrapper.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMvCameraControlWrapper.so.4.7.0.1" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMvCamLVision.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMvCamLVision.so.4.7.0.3" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMVGigEVisionSDK.so" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/libMVGigEVisionSDK.so.4.7.1.1" \
-                "/opt/mvs-usb3-core/lib/${arch_dir}/MvProducerGEV.cti"; \
-            ;; \
-        *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac; \
+    # 注意：不要裁剪 MVS 的运行库。MVS 4.7.1.3 在 MV_CC_EnumDevices 初始化时会
+    # 无条件 dlopen（绝对路径）libMVGigEVisionSDK.so / libMvProducerVIR.so /
+    # MvFGProducerGEV.cti 等库，缺失任一都会返回 0x8000000c (MV_E_LOAD_LIBRARY)，
+    # 导致 AutoAimCapturerComponent 枚举不到海康相机（实测）。
     rm -rf /var/lib/apt/lists/* /tmp/mvs-src /tmp/mvs.tar.gz; \
     cmake_dir=/opt/mvs-usb3-core/lib/cmake/MVSUSB3Core; \
     <<EOF cat > "${cmake_dir}/MVSUSB3CoreConfig.cmake"

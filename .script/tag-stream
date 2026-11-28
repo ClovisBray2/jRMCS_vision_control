@@ -1,0 +1,6 @@
+#!/bin/bash
+# 把「标签识别画面」推成 RTP（宿主机 ffplay 观看）。用法: tag-stream [port]
+source ~/env_setup.bash
+PORT="${1:-5000}"
+exec python3 "${RMCS_PATH:-/workspaces/RMCS}/rmcs_ws/src/rmcs_camera_preview/scripts/stream_camera.py" \
+    --ros-args -p image_topic:=/tag_detect/annotated -p fps:=30 -p scale:=1 -p port:="${PORT}"

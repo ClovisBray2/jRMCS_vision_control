@@ -1,0 +1,7 @@
+# Hikrobotics 工业相机（MV-CS016-10UC 等 USB3 相机）USB 权限规则
+# 非 root 进程（容器内 ubuntu 用户）需要读写 /dev/bus/usb/<bus>/<dev> 才能开流。
+# 安装：
+#   sudo cp 95-hikrobot-camera.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# 装好后拔插一次相机，确认节点权限为 crw-rw-rw-。
+SUBSYSTEM=="usb", ATTR{idVendor}=="2bdf", MODE="0666", GROUP="plugdev"

@@ -1,0 +1,184 @@
+#!/bin/bash
+# 释放海康相机（MV-CS016-10UC）并修复「相机被占用 / 枚举不到」。
+#
+# 【为什么会「相机被占用」】USB3 相机是独占设备，同一时刻只允许一个进程打开。
+# 以下情况都会出现 "相机被占用 / Access denied / No compatible device found"：
+#   1. 有进程还没退出：rmcs_executor（auto_aim_capturer 占着相机）、tag_detect、
+#      stream_camera 等；
+#   2. ros2 launch 是父进程、rmcs_executor 是子进程。kill -9 或父进程被强杀时，
+#      子进程会残留并继续占着 USB 设备；
+#   3. 进程被异常杀掉后，相机在 USB 层「卡死」：lsusb 能看到设备，但 MVS 枚举
+#      数量为 0，必须做 USB 复位（USBDEVFS_RESET）才能恢复。
+#
+# 【本脚本做的事】杀进程 → USB 复位 → 校验相机可枚举（全部自动，无需 sudo）。
+#
+# 用法:
+#   camera-free              # 默认：杀进程 + 复位 + 校验
+#   camera-free --no-reset   # 只杀进程，不复位
+#   camera-free --reset      # 只复位（不杀进程；会打断正在推流的相机，慎用）
+#   camera-free --status     # 只检查状态，不动作
+source ~/env_setup.bash 2>/dev/null || true
+
+CAM_VIDPID="2bdf:0001"
+MODE="${1:-all}"
+
+case "$MODE" in
+    ""|all|--all) MODE="all" ;;
+    --no-reset)   MODE="kill" ;;
+    --reset)      MODE="reset" ;;
+    --status)     MODE="status" ;;
+    *) echo "未知参数: $1（可用 --no-reset / --reset / --status）"; exit 2 ;;
+esac
+
+# ---------- 工具函数 ----------
+
+cam_dev() {
+    lsusb | awk -v vp="$CAM_VIDPID" '$0 ~ vp { print "/dev/bus/usb/" $2 "/" $4 }' | tr -d ':' | head -1
+}
+
+proc_list() {
+    pgrep -af "rmcs_executor|ros2 launch rmcs_bringup|[t]ag_detect\.py|[s]tream_camera\.py" 2>/dev/null
+}
+
+fd_holders() {
+    # 通过 /proc 找出真正打开了相机 USB 设备的进程（不依赖进程名，最可靠）
+    local dev p f t
+    dev=$(cam_dev); [ -z "$dev" ] && return 0
+    for p in /proc/[0-9]*/fd; do
+        [ -r "$p" ] || continue
+        for f in "$p"/*; do
+            t=$(readlink "$f" 2>/dev/null) || continue
+            if [ "$t" = "$dev" ]; then echo "${p#/proc/}" | sed 's#/fd$##'; fi
+        done
+    done 2>/dev/null | sort -u
+}
+
+enum_count() {
+    # 注意：libMvCameraControl 会往 stdout 打印 "XOpenDisplay Fail" 之类的噪音，
+    # 这里只取输出里的纯数字行。
+    python3 - <<'PYEOF' 2>/dev/null | grep -E '^-?[0-9]+$' | tail -1
+import ctypes
+class DevList(ctypes.Structure):
+    _fields_ = [("nDeviceNum", ctypes.c_uint), ("pDeviceInfo", ctypes.c_void_p * 256)]
+try:
+    lib = ctypes.CDLL("/opt/mvs-usb3-core/lib/64/libMvCameraControl.so")
+    lst = DevList()
+    lib.MV_CC_EnumDevices(4, ctypes.byref(lst))
+    print(lst.nDeviceNum)
+except Exception:
+    print(-1)
+PYEOF
+}
+
+usb_reset() {
+    local dev
+    dev=$(cam_dev)
+    if [ -z "$dev" ]; then echo "  未发现相机（$CAM_VIDPID），跳过复位"; return 1; fi
+    echo "  USB 复位: $dev"
+    if python3 - "$dev" <<'PYEOF' 2>/dev/null
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.ioctl(fd, 0x5514)  # USBDEVFS_RESET
+os.close(fd)
+PYEOF
+    then return 0; fi
+    if [ -x /tmp/usbreset ]; then sudo /tmp/usbreset "$dev" 2>/dev/null && return 0; fi
+    return 1
+}
+
+status_report() {
+    echo "== 相机设备 =="
+    local dev n
+    dev=$(cam_dev)
+    if [ -z "$dev" ]; then
+        echo "  未发现（lsusb 里没有 $CAM_VIDPID）"
+    else
+        n=$(enum_count)
+        case "$n" in
+            0|-1) echo "  $dev  MVS 枚举 0 台 → 相机卡死，需要 camera-free 复位（或重插）" ;;
+            *)    echo "  $dev  MVS 枚举 $n 台 → 可正常打开" ;;
+        esac
+    fi
+    echo "== 可能占用相机的进程 =="
+    local procs
+    procs=$(proc_list)
+    if [ -n "$procs" ]; then echo "$procs"; else echo "  （无）"; fi
+    echo "== 真正打开相机设备的进程 =="
+    local holders
+    holders=$(fd_holders)
+    if [ -n "$holders" ]; then
+        for h in $holders; do echo "  PID $h  $(tr '\0' ' ' < /proc/$h/cmdline 2>/dev/null)"; done
+    else
+        echo "  （无）"
+    fi
+    echo "== tag_detect 实例（marker_size）=="
+    local det found=0
+    for det in $(pgrep -f "[t]ag_detect\.py" 2>/dev/null); do
+        found=1
+        echo "  PID $det  $(tr '\0' ' ' < /proc/$det/cmdline 2>/dev/null | grep -o 'marker_size:=[0-9.]*' || echo 'marker_size:=?' )"
+    done
+    if [ "$found" = "0" ]; then echo "  （无）"; fi
+    echo "  提示：测距=标签黑边实际尺寸决定倍数误差；黑边 4cm 必须用 marker_size=0.04。"
+}
+
+# ---------- 主流程 ----------
+
+if [ "$MODE" = "status" ]; then
+    status_report
+    exit 0
+fi
+
+if [ "$MODE" = "all" ] || [ "$MODE" = "kill" ]; then
+    echo "== 占用相机的进程 =="
+    proc_list || echo "  （无）"
+
+    # 1) 先停 launch（向子进程发干净退出信号），再兜底结束残留
+    pkill -TERM -f "ros2 launch rmcs_bringup" 2>/dev/null
+    sleep 1
+    pkill -TERM -f "rmcs_executor --ros-args" 2>/dev/null
+    pkill -TERM -f "[t]ag_detect\.py" 2>/dev/null
+    pkill -TERM -f "[s]tream_camera\.py" 2>/dev/null
+    # 2) 再按「谁真的打开了设备」补杀（防止改名/异常启动的进程漏网）
+    for p in $(fd_holders); do kill -TERM "$p" 2>/dev/null; done
+    sleep 1
+
+    if pgrep -f "rmcs_executor --ros-args" >/dev/null 2>&1; then
+        echo "强制结束 rmcs_executor 残留"
+        pkill -KILL -f "rmcs_executor --ros-args" 2>/dev/null
+        sleep 1
+    fi
+    for p in $(fd_holders); do kill -KILL "$p" 2>/dev/null; done
+
+    echo "== 清理后 =="
+    proc_list || echo "  （无进程）"
+fi
+
+if [ "$MODE" = "all" ] || [ "$MODE" = "reset" ]; then
+    echo "== 相机状态 =="
+    if [ "$MODE" = "reset" ]; then
+        usb_reset || { echo "  复位失败：请重插相机"; exit 1; }
+        sleep 2
+    else
+        n=$(enum_count)
+        if [ "$n" = "0" ] || [ "$n" = "-1" ]; then
+            echo "  MVS 枚举 0 台 → 相机卡死，执行 USB 复位"
+            usb_reset || { echo "  复位失败：请重插相机，或在宿主机 sudo /tmp/usbreset $(cam_dev)"; exit 1; }
+            sleep 2
+        else
+            echo "  MVS 枚举 $n 台 → 无需复位"
+        fi
+    fi
+fi
+
+# ---------- 最终校验 ----------
+echo "== 最终校验 =="
+dev=$(cam_dev)
+if [ -z "$dev" ]; then
+    echo "  未发现相机，请检查 USB 连接"; exit 1
+fi
+n=$(enum_count)
+if [ "$n" = "0" ] || [ "$n" = "-1" ]; then
+    echo "  相机仍不可枚举 → 请重插相机（或宿主机 sudo /tmp/usbreset $dev）"; exit 1
+fi
+echo "  相机已就绪（MVS 枚举 $n 台，$dev）"
+echo "  提示：宿主机 ffplay 不占用相机，但会占用 UDP 播放端口；停止推流后记得关掉它。"

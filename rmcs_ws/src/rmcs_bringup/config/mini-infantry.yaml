@@ -4,35 +4,35 @@ rmcs_executor:
     components:
       - rmcs_core::hardware::MiniInfantry -> mini_infantry_hardware
 
-      - rmcs_core::referee::Status -> referee_status
-      - rmcs_core::referee::Command -> referee_command
+      # - rmcs_core::referee::Status -> referee_status
+      # - rmcs_core::referee::Command -> referee_command
 
-      - rmcs_core::referee::command::Interaction -> referee_interaction
-      - rmcs_core::referee::command::interaction::Ui -> referee_ui
-      - rmcs_core::referee::app::ui::MiniInfantry -> mini_infantry_ui
+      # - rmcs_core::referee::command::Interaction -> referee_interaction
+      # - rmcs_core::referee::command::interaction::Ui -> referee_ui
+      # - rmcs_core::referee::app::ui::MiniInfantry -> mini_infantry_ui
 
-      - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
-      - rmcs_core::controller::pid::ErrorPidController -> yaw_angle_pid_controller
-      - rmcs_core::controller::pid::PidController -> yaw_velocity_pid_controller
-      - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_pid_controller
-      - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
+      # - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
+      # - rmcs_core::controller::pid::ErrorPidController -> yaw_angle_pid_controller
+      # - rmcs_core::controller::pid::PidController -> yaw_velocity_pid_controller
+      # - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_pid_controller
+      # - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
 
-      - rmcs_core::controller::shooting::FrictionWheelController -> friction_wheel_controller
-      - rmcs_core::controller::shooting::HeatController -> heat_controller
-      - rmcs_core::controller::shooting::BulletFeederController17mm -> bullet_feeder_controller
-      - rmcs_core::controller::pid::PidController -> left_friction_velocity_pid_controller
-      - rmcs_core::controller::pid::PidController -> right_friction_velocity_pid_controller
-      - rmcs_core::controller::pid::PidController -> bullet_feeder_velocity_pid_controller
+      # - rmcs_core::controller::shooting::FrictionWheelController -> friction_wheel_controller
+      # - rmcs_core::controller::shooting::HeatController -> heat_controller
+      # - rmcs_core::controller::shooting::BulletFeederController18mm -> bullet_feeder_controller
+      # - rmcs_core::controller::pid::PidController -> left_friction_velocity_pid_controller
+      # - rmcs_core::controller::pid::PidController -> right_friction_velocity_pid_controller
+      # - rmcs_core::controller::pid::PidController -> bullet_feeder_velocity_pid_controller
 
-      - rmcs_core::controller::chassis::ChassisController -> chassis_controller
-      - rmcs_core::controller::chassis::JChassisPowerController -> chassis_power_controller
-      - rmcs_core::controller::chassis::JOmniWheelController -> omni_wheel_controller
+      # - rmcs_core::controller::chassis::ChassisController -> chassis_controller
+      # - rmcs_core::controller::chassis::JChassisPowerController -> chassis_power_controller
+      # - rmcs_core::controller::chassis::JOmniWheelController -> omni_wheel_controller
 
-      - rmcs::AutoAimComponent -> auto_aim_component
-      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      # - rmcs::AutoAimComponent -> auto_aim_component
+      # - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
 
-      - rmcs_core::controller::diagnosis::Diagnosis -> diagnosis
-      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+      # - rmcs_core::controller::diagnosis::Diagnosis -> diagnosis
+      # - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
 
 value_broadcaster:
   ros__parameters:
@@ -60,8 +60,8 @@ mini_infantry_hardware:
   ros__parameters:
     # TODO(hardware-migration): replace with the real C-board serial numbers; the SDK throws if
     # no board matches the filter.
-    board_serial_top_board: "placeholder-top"
-    board_serial_bottom_board: "placeholder-bottom"
+    board_serial_top_board: "D4-64F9-ABFB-B780-6C7E-FF47-6E93"
+    board_serial_bottom_board: ""
     yaw_motor_zero_point: 3606
     pitch_motor_zero_point: 7556
 
@@ -207,3 +207,32 @@ diagnosis:
 
     enable_motor_check: true
     enable_supercap_check: true
+
+auto_aim_component:
+  ros__parameters:
+    # 核心参数
+    dangerous_fallback: ""
+    manual_shoot: false
+    enable_rune: true
+    default_attack_rune: false
+    track_ids: [FULL]
+    
+    # 相机在 PitchLink 下的平移外参 [x, y, z]，单位：米
+    # 现在没装相机，先全填 0.0。以后装了相机，测出物理距离再改
+    camera_translation: [0.0, 0.0, 0.0]
+
+    # 火控参数（全套）
+    fire_control:
+      bullet_speed: 15.0
+      shoot_delay: 0.04
+      offset_yaw: 0.0
+      offset_pitch: 0.0
+      attack_window: 120.0
+      degraded_angle_speed: 12.0
+      window_redundancy: 0.8
+      attack_preaim: true
+      window_hysteresis: 0.2
+      yaw_tolerance: 0.07
+      pitch_tolerance: 0.04
+      rune_idle_duration: 0.4
+      rune_shoot_duration: 0.2

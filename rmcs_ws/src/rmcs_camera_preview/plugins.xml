@@ -1,0 +1,5 @@
+<library path="rmcs_camera_preview_component">
+  <class type="rmcs::CameraPreviewComponent" base_class_type="rmcs_executor::Component">
+    <description>Publishes capturer CameraFrame events as sensor_msgs/Image for Foxglove preview.</description>
+  </class>
+</library>

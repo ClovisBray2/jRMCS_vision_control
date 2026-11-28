@@ -30,6 +30,7 @@ rmcs_executor:
 
       - rmcs::AutoAimComponent -> auto_aim_component
       - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      - rmcs::CameraPreviewComponent -> camera_preview
 
       - rmcs_core::controller::diagnosis::Diagnosis -> diagnosis
       - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
@@ -53,13 +54,57 @@ auto_aim_capturer:
     # Hardware-synchronised capture requires the camera exposure signal wired to a C-board GPIO
     # channel. Until that is connected, run in software-sync mode.
     use_hardware_sync: false
+    # 采集帧率（代码默认 249.1 为相机上限；60 更稳，确认线材良好后可上调）
+    framerate: 60.0
+
+# 把采集组件的内部相机帧转成 ROS sensor_msgs/Image，供 Foxglove 的 Image 面板显示。
+camera_preview:
+  ros__parameters:
+    input_topic: "/gimbal/auto_aim/camera_frame"
+    output_topic: "/camera/image_raw"
+    # 预览帧率与降采样倍数（1/2/4/8），默认 15fps + 2 倍降采样（720x540）
+    preview_fps: 15.0
+    scale: 2
+
+# 自瞄组件参数：manual_shoot / camera_translation / fire_control.* 为无默认值的必填项，
+# 缺失会在启动时报 ParameterNotDeclaredException。参数含义见
+# rmcs_ws/src/rmcs_auto_aim_v2/config/executor.yaml。
+auto_aim_component:
+  ros__parameters:
+    # 危险回退：red | blue，裁判系统 ID 缺席时强行绑定阵营，仅供调试
+    dangerous_fallback: "red"   # 无裁判系统时假装自己是红方 → 只识别蓝方装甲板
+    # 开火条件：true 需开火意图（左键/左拨杆 DOWN），false 只需自瞄允许
+    manual_shoot: false
+    # 能量机关模式
+    enable_rune: true
+    default_attack_rune: false
+    # 跟踪目标兵种白名单，FULL 表示全部
+    track_ids: [FULL]
+
+    # 相机在 PitchLink 下的平移外参 [x, y, z]，单位：米（仅平移）
+    camera_translation: [0.0, 0.0, 0.0]
+
+    fire_control:
+      bullet_speed: 15.0       # m/s
+      shoot_delay: 0.04        # s
+      offset_yaw: 0.0          # degree
+      offset_pitch: 0.0        # degree
+      attack_window: 120.0     # degree (total window)
+      degraded_angle_speed: 12.0
+      window_redundancy: 0.8
+      attack_preaim: true
+      window_hysteresis: 0.2
+      yaw_tolerance: 0.07      # m
+      pitch_tolerance: 0.04    # m
+      rune_idle_duration: 0.4  # s
+      rune_shoot_duration: 0.2 # s
 
 dual_sentry_hardware:
   ros__parameters:
     # TODO(hardware-migration): replace the placeholder serials with the real board serials
     # before running on hardware; the SDK throws if no board matches.
-    board_serial_top_board: "placeholder-top"
-    board_serial_bottom_board: "placeholder-bottom"
+    board_serial_top_board: "D4-2EEA-E236-F8E4-62C8-9974-F3A5"
+    board_serial_bottom_board: "D4-7C74-3B6F-7B82-B341-E573-0470"
     bottom_yaw_motor_zero_point: 4000
     top_yaw_motor_zero_point: 2434
     pitch_motor_zero_point: 34776 # 33524

@@ -1,0 +1,44 @@
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      - rmcs::AutoAimComponent -> auto_aim_component
+      - rmcs::CameraPreviewComponent -> camera_preview
+
+# 把采集组件的内部相机帧转成 ROS sensor_msgs/Image，供 Foxglove 的 Image 面板显示。
+camera_preview:
+  ros__parameters:
+    input_topic: "/gimbal/auto_aim/camera_frame"
+    output_topic: "/camera/image_raw"
+    # 预览帧率与降采样倍数（1/2/4/8）。1440x1080 原始画面经 Foxglove 传输较重，
+    # 默认 15fps + 2 倍降采样（720x540）；只看画面可再调大 scale 或调低 preview_fps。
+    preview_fps: 15.0
+    scale: 2
+
+auto_aim_capturer:
+  ros__parameters:
+    use_hardware_sync: false
+    imu_snapshot_topic: ""
+    frame_topic: "/gimbal/auto_aim/camera_frame"
+
+auto_aim_component:
+  ros__parameters:
+    manual_shoot: false
+    # 无裁判系统时假装自己是红方（RED_SENTRY）→ 敌方颜色=蓝，只跟踪蓝方装甲板
+    dangerous_fallback: "red"
+    camera_translation: [0.0, 0.0, 0.0]
+    fire_control:
+      bullet_speed: 15.0
+      shoot_delay: 0.04
+      offset_yaw: 0.0
+      offset_pitch: 0.0
+      attack_window: 120.0
+      degraded_angle_speed: 12.0
+      window_redundancy: 0.8
+      attack_preaim: true
+      window_hysteresis: 0.2
+      yaw_tolerance: 0.07
+      pitch_tolerance: 0.04
+      rune_idle_duration: 0.4
+      rune_shoot_duration: 0.2

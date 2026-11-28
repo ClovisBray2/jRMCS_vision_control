@@ -49,33 +49,33 @@ public:
         tf_->set_transform<PitchLink, MuzzleLink>(Eigen::Translation3d{0.0, 0.0, 0.0});
 
         gimbal_calibrate_subscription_ = create_subscription<std_msgs::msg::Int32>(
-            "/gimbal/calibrate", rclcpp::QoS{0}, [this](std_msgs::msg::Int32::UniquePtr&& msg) {
+            "/gimbal/calibrate", rclcpp::QoS{1}, [this](std_msgs::msg::Int32::UniquePtr&& msg) {
                 gimbal_calibrate_subscription_callback(std::move(msg));
             });
 
         top_board_ = std::make_unique<TopBoard>(
             *this, *command_component_, get_parameter("board_serial_top_board").as_string());
-        bottom_board_ = std::make_unique<BottomBoard>(
-            *this, *command_component_, get_parameter("board_serial_bottom_board").as_string());
+        // bottom_board_ = std::make_unique<BottomBoard>(
+        //     *this, *command_component_, get_parameter("board_serial_bottom_board").as_string());
     }
 
     ~MiniInfantry() override = default;
 
     void update() override {
         top_board_->update();
-        bottom_board_->update();
+        // bottom_board_->update();
     }
 
     void command_update() {
         top_board_->command_update();
-        bottom_board_->command_update();
+        // bottom_board_->command_update();
     }
 
 private:
     void gimbal_calibrate_subscription_callback(std_msgs::msg::Int32::UniquePtr) {
-        RCLCPP_INFO(
-            get_logger(), "[gimbal calibration] New yaw offset: %d",
-            bottom_board_->gimbal_yaw_motor_.calibrate_zero_point());
+        // RCLCPP_INFO(
+        //     get_logger(), "[gimbal calibration] New yaw offset: %d",
+        //     bottom_board_->gimbal_yaw_motor_.calibrate_zero_point());
         RCLCPP_INFO(
             get_logger(), "[gimbal calibration] New pitch offset: %d",
             top_board_->gimbal_pitch_motor_.calibrate_zero_point());

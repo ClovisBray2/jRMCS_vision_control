@@ -1,5 +1,12 @@
 #!/bin/bash
 
+# 在 zsh 中误 source 本文件时，转发到 zsh 版本。
+# zsh 没有 BASH_SOURCE，ROS 的 setup.bash 会把当前目录误当成安装根，导致环境不生效。
+if [ -n "${ZSH_VERSION:-}" ]; then
+    source "${HOME}/env_setup.zsh"
+    return 0
+fi
+
 : "${RMCS_PATH:=/workspaces/RMCS}"
 
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST

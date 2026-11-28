@@ -1,0 +1,27 @@
+#!/bin/bash
+# 视觉标签（ArUco）识别。用法: tag-detect [marker_size]
+# marker_size = 标签黑色外框的【实测边长】（米）。
+#   - 手机屏幕显示 4cm 标签 → 0.04（默认值）
+#   - A4 纸 100% 打印的标签 → 黑边 12cm → 0.12
+# 注意：测距误差倍数 = marker_size / 黑边实际尺寸。填错就是固定倍数偏差，
+#       比如黑边 4cm 却传 0.12，读数会正好放大 3 倍。
+source ~/env_setup.bash
+MARKER_SIZE="${1:-0.04}"
+
+# 同一个系统里跑两个 tag_detect 会同时往 /tag_detect/annotated 发布，
+# 画面上的距离会在几倍之间来回跳，非常难排查，这里直接拦住。
+others=$(pgrep -f "[t]ag_detect\.py" 2>/dev/null | grep -v "^$$\$" || true)
+if [ -n "$others" ]; then
+    echo "错误：已有 tag_detect 实例在运行："
+    for p in $others; do
+        echo "  PID $p  $(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -o 'marker_size:=[0-9.]*' || true)"
+    done
+    echo
+    echo "两个实例会同时向 /tag_detect/annotated 发布，导致读数倍数乱跳。"
+    echo "先执行 camera-free（会一并结束它们），再重新启动一个实例。"
+    exit 1
+fi
+
+echo "tag_detect 启动：marker_size=${MARKER_SIZE} m（标签黑色外框实测边长）"
+exec python3 "${RMCS_PATH:-/workspaces/RMCS}/rmcs_ws/src/rmcs_camera_preview/scripts/tag_detect.py" \
+    --ros-args -p marker_size:="${MARKER_SIZE}" -p max_rate:=30.0

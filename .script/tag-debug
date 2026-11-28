@@ -1,0 +1,50 @@
+#!/bin/bash
+# 一键启动「视觉标签调试」：tmux 会话 tag-debug
+#   - rmcs   : set-robot tag-test + launch-rmcs（相机 + ROS 图像）
+#   - detect : tag-detect（ArUco 识别）
+#   - stream : tag-stream（标签画面 RTP 推流，宿主机 ffplay 观看）
+#
+# 用法: tag-debug [marker_size] [port] [auto_stop_minutes]
+#   tag-debug                # 默认标签 4cm（手机屏幕显示）、RTP 5000
+#   tag-debug 0.12 5000      # 打印的 A4 标签（黑边 12cm）、端口 5000
+#   tag-debug 0.04 5000 30   # 30 分钟后自动停掉全部后台进程并释放相机
+#
+# 宿主机看画面：
+#   ffplay -x 1280 -y 720 -fflags nobuffer -flags low_delay -framedrop \
+#     -protocol_whitelist file,udp,rtp -i /home/clovisbray/jRMCS/foxglove/auto_aim.sdp
+
+ROOT="${RMCS_PATH:-/workspaces/RMCS}"
+MARKER_SIZE="${1:-0.04}"
+PORT="${2:-5000}"
+AUTO_STOP_MIN="${3:-0}"
+SESSION="tag-debug"
+
+source ~/env_setup.bash
+
+# 清理旧会话与旧进程（相机是独占设备：同一时刻只能有一个实例打开它）
+tmux kill-session -t "${SESSION}" 2>/dev/null || true
+"${ROOT}/.script/camera-free"
+sleep 1
+
+tmux new-session -d -s "${SESSION}" -n "rmcs" \
+    "bash -c '${ROOT}/.script/set-robot tag-test && ${ROOT}/.script/launch-rmcs'"
+sleep 2
+tmux new-window -t "${SESSION}" -n "detect" \
+    "bash -c '${ROOT}/.script/tag-detect ${MARKER_SIZE}'"
+tmux new-window -t "${SESSION}" -n "stream" \
+    "bash -c '${ROOT}/.script/tag-stream ${PORT}'"
+
+# 可选：N 分钟后自动停掉所有后台进程并释放相机（避免忘记关、相机被占用）
+if awk "BEGIN{exit !(${AUTO_STOP_MIN} > 0)}" 2>/dev/null; then
+    secs=$(awk "BEGIN{printf \"%d\", ${AUTO_STOP_MIN} * 60}")
+    tmux new-window -t "${SESSION}" -n "auto-stop" \
+        "bash -c 'sleep ${secs}; ${ROOT}/.script/camera-free; tmux run-shell -b \"sleep 1; tmux kill-session -t ${SESSION}\"'"
+fi
+tmux select-window -t "${SESSION}:0"
+
+echo "tag-debug 已启动（tmux 会话: ${SESSION}）"
+echo "  标签尺寸: ${MARKER_SIZE} m，RTP 端口: ${PORT}"
+echo "  attach: tmux attach -t ${SESSION}"
+if [ -t 1 ]; then
+    tmux attach -t "${SESSION}"
+fi

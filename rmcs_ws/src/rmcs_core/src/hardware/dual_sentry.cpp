@@ -17,6 +17,7 @@
 #include <rclcpp/subscription.hpp>
 #include <rmcs_description/tf_description.hpp>
 #include <rmcs_executor/component.hpp>
+#include <rmcs_msgs/imu_snapshot.hpp>
 #include <rmcs_msgs/serial_interface.hpp>
 #include <rmcs_utility/ring_buffer.hpp>
 #include <std_msgs/msg/int32.hpp>
@@ -30,6 +31,7 @@
 #include "hardware/device/dr16.hpp"
 #include "hardware/device/gy614.hpp"
 #include "hardware/device/j_supercap.hpp"
+#include "hardware/device/remote_control.hpp"
 
 namespace rmcs_core::hardware {
 
@@ -51,9 +53,13 @@ public:
         tf_->set_transform<PitchLink, MuzzleLink>(Eigen::Translation3d{0.0, 0.0, 0.0});
 
         gimbal_calibrate_subscription_ = create_subscription<std_msgs::msg::Int32>(
-            "/gimbal/calibrate", rclcpp::QoS{0}, [this](std_msgs::msg::Int32::UniquePtr&& msg) {
+            "/gimbal/calibrate", rclcpp::QoS{1}, [this](std_msgs::msg::Int32::UniquePtr&& msg) {
                 gimbal_calibrate_subscription_callback(std::move(msg));
             });
+
+        // 遥控输入仲裁（DR16/VT13），注册 /remote/keyboard、/remote/mouse、/remote/switch/* 等
+        // 输出，供 referee_ui、摩擦轮/底盘控制器等组件使用；接线与 dual_infantry 一致。
+        remote_control_ = std::make_unique<device::RemoteControl>(*this);
 
         top_board_ = std::make_unique<TopBoard>(
             *this, *command_component_, get_parameter("board_serial_top_board").as_string());
@@ -66,6 +72,7 @@ public:
     void update() override {
         top_board_->update();
         bottom_board_->update();
+        remote_control_->update();
     }
 
     void command_update() {
@@ -148,6 +155,12 @@ private:
 
             dual_sentry.register_output("/debug/pitch/raw_angle", debug_pitch_raw_angle_);
             dual_sentry.register_output("/debug/top_yaw/raw_angle", debug_top_yaw_raw_angle_);
+
+            dual_sentry.remote_control_->register_dr16(&dr16_);
+
+            // Auto-aim synchronization: the attitude filter publishes a timestamped IMU snapshot
+            // that the auto-aim capturer pairs with camera frames (same as dual_infantry).
+            dual_sentry.register_output("/gimbal/auto_aim/imu_snapshot", imu_snapshot_output_);
 
             board_ = std::make_unique<librmcs::board::CBoard>(*this, board_serial);
         }
@@ -248,8 +261,9 @@ private:
             const auto timestamp = board_clock_lifter_.lift_timestamp(data.timestamp_quarter_us);
             if (!timestamp.has_value())
                 return;
-            imu_.try_update_with_gyroscope_sample(
-                data.x - imu_bias_x, data.y - imu_bias_y, data.z - imu_bias_z, *timestamp);
+            if (const auto snapshot = imu_.try_update_with_gyroscope_sample(
+                    data.x - imu_bias_x, data.y - imu_bias_y, data.z - imu_bias_z, *timestamp))
+                imu_snapshot_output_.emit(*snapshot);
         }
 
         OutputInterface<rmcs_description::Tf>& tf_;
@@ -263,6 +277,9 @@ private:
         OutputInterface<double> gimbal_pitch_velocity_imu_;
         OutputInterface<double> debug_pitch_raw_angle_;
         OutputInterface<double> debug_top_yaw_raw_angle_;
+
+        // Auto-aim synchronization event consumed by AutoAimCapturerComponent.
+        EventOutputInterface<rmcs_msgs::ImuSnapshot> imu_snapshot_output_;
 
         int16_t imu_bias_x = 0, imu_bias_y = 0, imu_bias_z = 0;
 
@@ -414,6 +431,8 @@ private:
     OutputInterface<rmcs_description::Tf> tf_;
 
     rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr gimbal_calibrate_subscription_;
+
+    std::unique_ptr<device::RemoteControl> remote_control_;
 
     std::unique_ptr<TopBoard> top_board_;
     std::unique_ptr<BottomBoard> bottom_board_;
