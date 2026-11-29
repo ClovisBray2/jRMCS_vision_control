@@ -11,6 +11,8 @@ RoboMaster Control System based on ROS2.
 
 main-jrmcs分支为本项目的主分支与默认分支，main分支保留用作于上游交互
 
+部分命令与内容需仔细辨别，不可直接复制，比如克隆仓库应拉取JROBO仓库而非ALLIANCE仓库。此处仍保留上游ALLIANCE战队地址便于其他操作。[回家的路](https://github.com/JinGangRobo/jRMCS/tree/main-jrmcs)
+
 ## Development
 
 ### Pre-requirements:
