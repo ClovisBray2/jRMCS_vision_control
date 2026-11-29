@@ -1,3 +1,8 @@
+# =============================================================================
+# 比赛用配置
+# 调试（键盘控底盘 / 虚拟遥控 / 绕过热量）请用: robot:=dual-infantry-debug
+# =============================================================================
+
 rmcs_executor:
   ros__parameters:
     update_rate: 1000.0
@@ -24,13 +29,13 @@ rmcs_executor:
       - rmcs_core::controller::pid::PidController -> right_friction_velocity_pid_controller
       - rmcs_core::controller::pid::PidController -> bullet_feeder_velocity_pid_controller
 
-      - rmcs::AutoAimComponent -> auto_aim_component
-      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      # AutoAim 子模块尚未拉取，补齐后再启用
+      # - rmcs::AutoAimComponent -> auto_aim_component
+      # - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
 
       - rmcs_core::controller::chassis::ChassisController -> chassis_controller
       - rmcs_core::controller::chassis::JChassisPowerController -> chassis_power_controller
       - rmcs_core::controller::chassis::JOmniWheelController -> omni_wheel_controller
-
       - rmcs_core::controller::diagnosis::Diagnosis -> diagnosis
       - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
 
@@ -49,7 +54,8 @@ value_broadcaster:
       - /debug/sliding_value
       - /chassis/power
       - /chassis/supercap/voltage
-      - /chassis/control_velocity
+      # value_broadcaster 只转发 double，DirectionVector 无法广播
+      #- /chassis/control_velocity
       - /chassis/control_power_limit
 
 
@@ -139,7 +145,6 @@ dual_yaw_solver:
 
 chassis_controller:
   ros__parameters:
-
     translational_velocity_max: 99.0
     angular_velocity_max: 25.0
 
@@ -225,9 +230,10 @@ bullet_feeder_velocity_pid_controller:
     measurement: /gimbal/bullet_feeder/velocity
     setpoint: /gimbal/bullet_feeder/control_velocity
     control: /gimbal/bullet_feeder/control_torque
-    kp: 0.0
+    # 迁移 v2 时漏掉的增益，原值全 0 导致力矩恒为 0（看起来像卡弹）
+    kp: 1.0
     ki: 0.0
-    kd: 0.0
+    kd: 20.0
 
 diagnosis:
   ros__parameters:
@@ -240,8 +246,8 @@ diagnosis:
       - /gimbal/bullet_feeder
       - /chassis/left_front_wheel
       - /chassis/right_front_wheel
-      - /chassis/left_back_wheel
       - /chassis/right_back_wheel
+      - /chassis/left_back_wheel
 
     enable_motor_check: true
     enable_supercap_check: true

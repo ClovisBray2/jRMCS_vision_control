@@ -24,30 +24,32 @@ public:
 
         following_velocity_controller_.output_max = +angular_velocity_max;
         following_velocity_controller_.output_min = -angular_velocity_max;
-
+        
+        //必须输入，本周期发来的信息
         register_input("/remote/joystick/right", joystick_right_);
         register_input("/remote/switch/right", switch_right_);
         register_input("/remote/switch/left", switch_left_);
         register_input("/remote/keyboard", keyboard_);
+        
+        //9个可选输入
+        register_input("/gimbal/yaw/angle", gimbal_yaw_angle_, false);                           //云台相对底盘的转角（弧度）
+        register_input("/gimbal/yaw/control_angle_error", gimbal_yaw_angle_error_, false);       //云台还差多少度到目标角
 
-        register_input("/gimbal/yaw/angle", gimbal_yaw_angle_, false);
-        register_input("/gimbal/yaw/control_angle_error", gimbal_yaw_angle_error_, false);
-
-        register_input("/chassis/yaw/velocity_imu", chassis_yaw_velocity_imu_, false);
+        register_input("/chassis/yaw/velocity_imu", chassis_yaw_velocity_imu_, false);           //IMU 测得的底盘实际转速
 
         register_input("/chassis/climber/direction", chassis_climb_direction_, false);
         register_input("/chassis/climber/speed", chassis_climb_speed_, false);
-        register_input("/chassis/climber/measure_yaw", chassis_measure_yaw_, false);
+        register_input("/chassis/climber/measure_yaw", chassis_measure_yaw_, false);             //爬坡时测的 yaw
 
-        register_input("/rmcs_navigation/enable_control", navigation_enable_control_, false);
-        register_input("/rmcs_navigation/chassis_velocity", navigation_command_velocity_, false);
-        register_input("/rmcs_navigation/chassis_behavior", navigation_chassis_behavior_, false);
+        register_input("/rmcs_navigation/enable_control", navigation_enable_control_, false);    //导航是否接管底盘
+        register_input("/rmcs_navigation/chassis_velocity", navigation_command_velocity_, false);//导航给的速度指令
+        register_input("/rmcs_navigation/chassis_behavior", navigation_chassis_behavior_, false);//导航要求的模式
 
-        register_output("/chassis/angle", chassis_angle_, kNaN);
+        register_output("/chassis/angle", chassis_angle_, kNaN);                                 //底盘当前角度
         register_output("/chassis/control_angle", chassis_control_angle_, kNaN);
         register_output("/chassis/control_mode", mode_, rmcs_msgs::ChassisMode::ALIGNMENT);
         register_output("/chassis/control_velocity", chassis_control_velocity_);
-        register_output("/chassis/is_spinning_forward", is_spinning_forward_, false);
+        register_output("/chassis/is_spinning_forward", is_spinning_forward_, false);            //小陀螺往哪边转
     }
 
     void before_updating() override {
@@ -96,6 +98,7 @@ public:
             }
 
             auto mode = *mode_;
+            //左拨杆不在最下档时，才允许改模式
             if (switch_left != Switch::DOWN) {
                 if (last_switch_right_ == Switch::MIDDLE && switch_right == Switch::DOWN) {
                     if (mode != rmcs_msgs::ChassisMode::SPIN_FAST) {
@@ -155,29 +158,39 @@ public:
     }
 
     auto update_spin_stuck_watchdog(rmcs_msgs::ChassisMode mode) -> void {
+        //用途：连续 0.3 秒转速都不达标，才认定真卡住，防止瞬时打滑误触发
         constexpr auto kSpinStuckConfirmTicks = std::size_t{300};
+        //用途：刚反转时车还带着惯性，IMU 测到的转速不可信。给 1 秒缓冲，等车重新转起来再开始检测
         constexpr auto kSpinReverseCooldownTicks = std::size_t{1000};
+        //完整含义： 判断“还在正常转”时，实测转速至少要达到期望转速的多少比例
         constexpr auto kSpinStuckAngularVelocityRatio = double{0.2};
 
         using rmcs_msgs::ChassisMode;
 
+        //还在冷却:
         if (spin_reverse_cooldown_ > 0) {
             --spin_reverse_cooldown_;
             spin_stuck_count_ = 0;
             return;
         }
 
+        //IMU = Inertial Measurement Unit，惯性测量单元 。一块芯片，里面通常有两个传感器
+        //陀螺仪（gyro） 角速度 （绕 x/y/z 三根轴的转速）
+        //加速度计（accel） 加速度 （包括重力方向，可算出倾角）
+        //不是小陀螺状态：
         if (!rmcs_msgs::is_spining(mode) || !chassis_yaw_velocity_imu_.ready()) {
             spin_stuck_count_ = 0;
             return;
         }
 
+        //检验转速是否足够：
         const auto expected = (mode == ChassisMode::SPIN_FAST ? 0.6 : 0.3) * angular_velocity_max;
         if (std::abs(*chassis_yaw_velocity_imu_) >= kSpinStuckAngularVelocityRatio * expected) {
             spin_stuck_count_ = 0;
             return;
         }
 
+        //先加 1，再用加完的值参与后面的参数比较
         if (++spin_stuck_count_ < kSpinStuckConfirmTicks)
             return;
 
@@ -188,9 +201,11 @@ public:
         node::warn("Spin stuck detected, reverse spinning direction.");
     }
     void update_velocity_control() {
+        //获取平移速度
         auto translational_velocity = update_translational_velocity_control();
+        //获取旋转速度
         auto angular_velocity = update_angular_velocity_control();
-
+        //构成一个三维变量
         chassis_control_velocity_->vector << translational_velocity, angular_velocity;
     }
 
@@ -199,6 +214,7 @@ public:
             && std::isfinite(*chassis_measure_yaw_);
     }
 
+    //作用 ：把任意角度折到`[-π, +π)` 区间。
     static auto normalize_signed_angle(double angle) noexcept {
         constexpr auto kTwoPi = 2.0 * std::numbers::pi;
         while (angle >= std::numbers::pi)
@@ -224,6 +240,7 @@ public:
                 if (superimposed.norm() > translational_velocity_max)
                     superimposed *= translational_velocity_max / superimposed.norm();
 
+                //导航和摇杆都以 云台 为参照，要`R(+yaw)` 转成 车体 坐标系。
                 return Eigen::Rotation2Dd{*gimbal_yaw_angle_} * superimposed;
             }
         }
@@ -250,6 +267,7 @@ public:
         switch (*mode_) {
         case ChassisMode::AUTO: break;
 
+        //`angular_velocity` 是 目标角速度
         case ChassisMode::SPIN_FAST:
             angular_velocity =
                 0.6 * (spinning_forward_ ? angular_velocity_max : -angular_velocity_max);
@@ -260,12 +278,16 @@ public:
             break;
 
             // @NOTE: Align With 4 Sides
-        case ChassisMode::ALIGNMENT_POWERED: [[fallthrough]];
+            //最省力气的方式:
+            //当你推摇杆想移动时，车会把车体转到“最省力的姿态”，也就是让车体的 x 轴或 y 轴对准你要走的方向
+        case ChassisMode::ALIGNMENT_POWERED: [[fallthrough]];//没有它，编译器会警告“隐式 fallthrough”
         case ChassisMode::ALIGNMENT: {
             const auto speed = chassis_control_velocity_->vector.head<2>();
             const auto line1 = Eigen::Vector2d{speed.x(), 0};
+            //line1是底盘正方向速度向量，这里就是为了让标量转换成向量
             const auto line2 = Eigen::Vector2d{0, speed.y()};
 
+            //从`from` 转到`to` 需要转多少角度
             const auto signed_angle = [](const Eigen::Vector2d& from, const Eigen::Vector2d& to) {
                 return std::atan2(from.x() * to.y() - from.y() * to.x(), from.dot(to));
             };
@@ -277,6 +299,7 @@ public:
         } break;
 
             // @NOTE: Align With 2 Sides
+        //下台阶前把车摆正，只允许 0° 或 180° 两个朝向
         case ChassisMode::STEP_DOWN: {
             double err = calculate_unsigned_chassis_angle_error(chassis_control_angle);
 
@@ -292,6 +315,7 @@ public:
         } break;
 
             // @NOTE: Align With 1 Sides
+            //飞坡模式，把车头正对坡道
         case ChassisMode::LAUNCH_RAMP: {
             double err = calculate_unsigned_chassis_angle_error(chassis_control_angle);
 
@@ -303,13 +327,13 @@ public:
         } break;
 
         case ChassisMode::CLIMB: {
-            chassis_control_angle = *chassis_climb_direction_;
-
+            chassis_control_angle = *chassis_climb_direction_;// 坡道方向
+            //chassis_measure_yaw_底盘绝对朝向
             const auto err = normalize_signed_angle(chassis_control_angle - *chassis_measure_yaw_);
             angular_velocity = following_velocity_controller_.update(err);
 
-            *chassis_angle_ = *chassis_measure_yaw_;
-            *chassis_control_angle_ = chassis_control_angle;
+            *chassis_angle_ = *chassis_measure_yaw_;//底盘朝向哪里
+            *chassis_control_angle_ = chassis_control_angle;//底盘该朝哪里
             return angular_velocity;
         }
         }
@@ -320,11 +344,15 @@ public:
         return angular_velocity;
     }
 
+
     double calculate_unsigned_chassis_angle_error(double& chassis_control_angle) {
         chassis_control_angle = *gimbal_yaw_angle_error_;
+        //`gimbal_yaw_angle_error_`信号名是`/gimbal/yaw/control_angle_error` ，发布者是 simple_gimbal_controller.cpp
+        //它是指:云台 还差多少度 到目标（云台视角）
         if (chassis_control_angle < 0)
             chassis_control_angle += 2 * std::numbers::pi;
 
+        //gimbal_yaw_angle_为云台正方向相对底盘正方向转过了多少角度 。
         double err = chassis_control_angle + *gimbal_yaw_angle_;
         if (err >= 2 * std::numbers::pi)
             err -= 2 * std::numbers::pi;
