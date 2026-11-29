@@ -17,6 +17,9 @@
     camera_matrix   内参 9 元素（默认取 config.yaml 的标定值）
     distort_coeff   畸变 5 元素（默认取 config.yaml 的标定值）
     frame_id        标记所在坐标系，默认 camera（光学系）
+    compressed_topic  压缩图话题，默认 /tag_detect/annotated/compressed
+    compressed_fps    压缩图发送帧率（Foxglove Image 面板用，默认 15）
+    jpeg_quality      压缩图 JPEG 质量，默认 75
 
 生成标签图片（打印用）：
     python3 -c "import cv2; d=cv2.aruco.Dictionary_get(cv2.aruco.DICT_4X4_50); \
@@ -30,11 +33,79 @@ import numpy as np
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CompressedImage, Image
 from visualization_msgs.msg import Marker, MarkerArray
 from geometry_msgs.msg import TransformStamped
 from tf2_ros import TransformBroadcaster
+
+
+# --------------------------------------------------------------------------------------
+# OpenCV ArUco 兼容层
+# --------------------------------------------------------------------------------------
+# 容器里是老版本 OpenCV（Dictionary_get / DetectorParameters_create / detectMarkers(...)），
+# 新版（>=4.7）改用 getPredefinedDictionary / ArucoDetector / generateImageMarker。
+# 两边都兼容，脚本在开发容器和宿主机上都能跑。
+
+
+def make_dictionary(name):
+    try:
+        dict_id = getattr(cv2.aruco, name)
+    except AttributeError as exc:
+        raise RuntimeError(f"未知的 ArUco 字典名: {name}") from exc
+    # 注意：优先用老 API（OpenCV <= 4.6 的 Dictionary_get）。
+    # 4.6 里虽然也有 getPredefinedDictionary，但老路径的语义最稳。
+    if hasattr(cv2.aruco, "Dictionary_get"):
+        return cv2.aruco.Dictionary_get(dict_id)
+    return cv2.aruco.getPredefinedDictionary(dict_id)
+
+
+def make_detector_parameters():
+    # 注意：OpenCV 4.6 里虽然存在 DetectorParameters 类，但直接 DetectorParameters()
+    # 构造出来的对象是不完整的（访问属性/传给 detectMarkers 会直接段错误！），
+    # 必须优先用 DetectorParameters_create()。4.7+ 才改成 DetectorParameters()。
+    if hasattr(cv2.aruco, "DetectorParameters_create"):
+        return cv2.aruco.DetectorParameters_create()
+    return cv2.aruco.DetectorParameters()
+
+
+def detect_markers(gray, dictionary, parameters):
+    # detectMarkers（新旧版本都有）优先；万一某个版本没绑定它，再用 ArucoDetector。
+    if hasattr(cv2.aruco, "detectMarkers"):
+        corners, ids, _ = cv2.aruco.detectMarkers(gray, dictionary, parameters=parameters)
+        return corners, ids
+    corners, ids, _ = cv2.aruco.ArucoDetector(dictionary, parameters).detectMarkers(gray)
+    return corners, ids
+
+
+def estimate_pose_single_markers(corners, marker_size, camera_matrix, distort_coeff):
+    """标签四角 -> (rvecs, tvecs)。旧版 OpenCV 直接用 estimatePoseSingleMarkers，
+    新版（4.7~4.9 删掉了该函数）用 solvePnP 兜底。"""
+    if hasattr(cv2.aruco, "estimatePoseSingleMarkers"):
+        pose = cv2.aruco.estimatePoseSingleMarkers(
+            corners, marker_size, camera_matrix, distort_coeff
+        )
+        return pose[0], pose[1]
+
+    half = marker_size / 2.0
+    object_points = np.array(
+        [
+            [-half, +half, 0.0],
+            [+half, +half, 0.0],
+            [+half, -half, 0.0],
+            [-half, -half, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    rvecs, tvecs = [], []
+    for corner in corners:
+        _, rvec, tvec = cv2.solvePnP(
+            object_points, corner.reshape(4, 2), camera_matrix, distort_coeff
+        )
+        rvecs.append(rvec)
+        tvecs.append(tvec)
+    return rvecs, tvecs
 
 
 def quaternion_from_rvec(rvec):
@@ -95,6 +166,11 @@ class TagDetect(Node):
         self.declare_parameter("annotated_topic", "/tag_detect/annotated")
         self.declare_parameter("markers_topic", "/tag_detect/markers")
         self.declare_parameter("frame_id", "camera")
+        # Foxglove 看画面用：sensor_msgs/Image 会按原始像素走 websocket（720x540 一帧约 1.1MB），
+        # 低帧率/高延迟；这里额外发一路 JPEG 压缩图（几十 KB/帧），Foxglove Image 面板选它。
+        self.declare_parameter("compressed_topic", "")
+        self.declare_parameter("compressed_fps", 10.0)
+        self.declare_parameter("jpeg_quality", 75)
 
         self.image_topic = self.get_parameter("image_topic").value
         self.marker_size = float(self.get_parameter("marker_size").value)
@@ -108,12 +184,8 @@ class TagDetect(Node):
         self.k_scaled = None
 
         dict_name = self.get_parameter("dictionary").value
-        try:
-            dict_id = getattr(cv2.aruco, dict_name)
-        except AttributeError:
-            raise RuntimeError(f"未知的 ArUco 字典名: {dict_name}")
-        self.dictionary = cv2.aruco.Dictionary_get(dict_id)
-        self.params = cv2.aruco.DetectorParameters_create()
+        self.dictionary = make_dictionary(dict_name)
+        self.params = make_detector_parameters()
 
         self.annotated_pub = self.create_publisher(
             Image, self.get_parameter("annotated_topic").value, 1
@@ -121,7 +193,24 @@ class TagDetect(Node):
         self.markers_pub = self.create_publisher(
             MarkerArray, self.get_parameter("markers_topic").value, 1
         )
-        self.sub = self.create_subscription(Image, self.image_topic, self.on_image, 1)
+
+        compressed_topic = self.get_parameter("compressed_topic").value
+        if not compressed_topic:
+            compressed_topic = (
+                str(self.get_parameter("annotated_topic").value).rstrip("/") + "/compressed"
+            )
+        self.compressed_topic = compressed_topic
+        self.compressed_fps = max(float(self.get_parameter("compressed_fps").value), 1.0)
+        self.jpeg_quality = int(min(max(int(self.get_parameter("jpeg_quality").value), 1), 100))
+        best_effort = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.annotated_compressed_pub = self.create_publisher(
+            CompressedImage, self.compressed_topic, best_effort
+        )
+        self.last_compressed_time = 0.0
+
+        # 图像订阅用 BEST_EFFORT：既兼容 camera_preview 的 reliable 发布者，
+        # 也兼容 /autoaim/annotated_image 这类 best_effort 发布者（可靠订阅者会收不到后者）。
+        self.sub = self.create_subscription(Image, self.image_topic, self.on_image, best_effort)
         self.tf = TransformBroadcaster(self)
 
         self.last_process_time = 0.0
@@ -140,9 +229,22 @@ class TagDetect(Node):
             return
         self.last_process_time = now
 
-        if msg.height <= 0 or msg.width <= 0 or len(msg.data) < msg.height * msg.width * 3:
+        if msg.height <= 0 or msg.width <= 0:
             return
-        img = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3).copy()
+
+        # 兼容 bgr8 / rgb8 / mono8 三种图像编码
+        if msg.encoding in ("bgr8", "") and len(msg.data) >= msg.height * msg.width * 3:
+            img = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3).copy()
+        elif msg.encoding == "rgb8" and len(msg.data) >= msg.height * msg.width * 3:
+            img = cv2.cvtColor(
+                np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width, 3),
+                cv2.COLOR_RGB2BGR,
+            )
+        elif msg.encoding in ("mono8", "8UC1") and len(msg.data) >= msg.height * msg.width:
+            gray_src = np.frombuffer(msg.data, dtype=np.uint8).reshape(msg.height, msg.width)
+            img = cv2.cvtColor(gray_src, cv2.COLOR_GRAY2BGR)
+        else:
+            return
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
         # 内参按「标定分辨率 -> 当前图像分辨率」等比缩放（fx/cx 按宽度、fy/cy 按高度）
@@ -165,7 +267,7 @@ class TagDetect(Node):
             self.k_scaled = None
         K_use = self.k_scaled if self.k_scaled is not None else self.K
 
-        corners, ids, _ = cv2.aruco.detectMarkers(gray, self.dictionary, parameters=self.params)
+        corners, ids = detect_markers(gray, self.dictionary, self.params)
 
         out = img
         marker_array = MarkerArray()
@@ -185,10 +287,9 @@ class TagDetect(Node):
 
         if ids is not None and len(ids) > 0:
             # OpenCV 4.6 返回 (rvecs, tvecs, objPoints)，这里只取前两个
-            pose = cv2.aruco.estimatePoseSingleMarkers(
+            rvecs, tvecs = estimate_pose_single_markers(
                 corners, self.marker_size, K_use, self.D
             )
-            rvecs, tvecs = pose[0], pose[1]
             cv2.aruco.drawDetectedMarkers(out, corners, ids)
             for i in range(len(ids)):
                 # OpenCV 4.6：drawFrameAxes 在 cv2 顶层命名空间（不是 cv2.aruco）
@@ -267,6 +368,26 @@ class TagDetect(Node):
 
         self.annotated_pub.publish(self.to_image_msg(out, stamp, "bgr8"))
         self.markers_pub.publish(marker_array)
+        self.publish_compressed(out, stamp)
+
+    def publish_compressed(self, mat, stamp):
+        """节流发送 JPEG 压缩图，供 Foxglove 的 Image 面板低带宽查看。"""
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if now - self.last_compressed_time < 1.0 / self.compressed_fps:
+            return
+        self.last_compressed_time = now
+
+        ok, encoded = cv2.imencode(
+            ".jpg", mat, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality]
+        )
+        if not ok:
+            return
+        msg = CompressedImage()
+        msg.header.stamp = stamp
+        msg.header.frame_id = self.frame_id
+        msg.format = "jpeg"
+        msg.data = encoded.tobytes()
+        self.annotated_compressed_pub.publish(msg)
 
     def to_image_msg(self, mat, stamp, encoding):
         msg = Image()

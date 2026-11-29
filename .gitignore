@@ -62,6 +62,8 @@ CATKIN_IGNORE
 # Hik camera log files
 MvFGSdkLog
 MvSdkLog
+# MVS SDK 在 Linux 上会把 Windows 的 %ALLUSERSPROFILE% 原样展开成目录名
+$(ALLUSERSPROFILE)/
 
 # SSH key files
 id_rsa

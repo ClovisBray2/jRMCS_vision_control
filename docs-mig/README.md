@@ -197,6 +197,61 @@ docs-mig/
 
 ---
 
+## 执行记录（阶段四：相机装车后的视觉标签识别 / 瞄准 / 复写纸统计）
+
+用户需求：相机装车后能正确识别并瞄准视觉标签（暂不做火控跟踪）；
+进阶：用复写纸在标签上留下的印记统计命中点均值 / 方差。
+
+### 改动文件清单
+
+| 文件 | 性质 | 说明 |
+|---|---|---|
+| `rmcs_ws/src/rmcs_camera_preview/src/tag_aim.cpp` | **新增** | `rmcs::TagAimComponent`：订阅 `/tag_detect/markers`，用内部 `/tf` 把标签中心换算到 `odom_imu`，发布 `/tag_aim/{should_control,control_direction}`，并发布 `/tag_aim/marker`（Foxglove 3D） |
+| `rmcs_ws/src/rmcs_camera_preview/plugins.xml` | 改 | 注册 `TagAimComponent` |
+| `rmcs_ws/src/rmcs_camera_preview/CMakeLists.txt` / `package.xml` | 改 | 新增 `rmcs_description` / `fast_tf` / `visualization_msgs` 依赖，编译 `src/tag_aim.cpp` |
+| `rmcs_ws/src/rmcs_camera_preview/scripts/tag_impact_stats.py` | **新增** | 复写纸印记统计：ArUco 定位（含解码失败时的外框回退）→ 单应拉平 → 印记检测 → 均值/方差/协方差/1σ 椭圆；文件模式 + ROS 实时模式；另发 `/tag_impact/annotated/compressed` |
+| `rmcs_ws/src/rmcs_camera_preview/scripts/tag_detect.py` | 改 | 增加 JPEG 压缩图输出（`/tag_detect/annotated/compressed`，Foxglove 低带宽查看）；图像订阅改 BEST_EFFORT；新增新旧 OpenCV ArUco API 兼容层（宿主/容器版本都能跑） |
+| `rmcs_ws/src/rmcs_camera_preview/scripts/image_compress.py` | **新增** | 通用原始图像 -> JPEG 压缩图转码节点（`foxglove-image` 封装），给 Foxglove Image 面板低延迟查看 `/camera/image_raw`、`/autoaim/annotated_image` 等 |
+| `rmcs_ws/src/rmcs_camera_preview/README.md` | **新增** | 相机装车后的标签瞄准、复写纸统计使用说明 |
+| `rmcs_ws/src/rmcs_core/src/controller/gimbal/simple_gimbal_controller.cpp` | 改 | 新增可选输入 `/tag_aim/should_control`、`/tag_aim/control_direction`，标签瞄准优先于装甲板自瞄；新增参数 `tag_aim_requires_remote`（默认 false） |
+| `rmcs_ws/src/rmcs_bringup/config/dual-sentry.yaml` | 改 | 新增 `rmcs::TagAimComponent -> tag_aim` 与 `tag_aim:` 参数块；`camera_preview.preview_fps` 15→30（标签瞄准刷新率）；`gimbal_controller.tag_aim_requires_remote: false` |
+| `.script/tag-aim` | **新增** | 车上启动标签识别（提示 rmcs_executor 是否在跑） |
+| `.script/tag-impact` | **新增** | 复写纸印记统计入口（文件/ROS 实时） |
+| `.script/tag-impact-live` | **新增** | 车上实时统计入口（固定 `--topic /camera/image_raw`，支持 `--once`） |
+| `.script/tag-detect` / `.script/tag-aim` | 改 | 支持 `[marker_size] [compressed_fps] [max_rate]` 参数（压缩图帧率/识别帧率可调）；`-X faulthandler` 便于定位底层崩溃 |
+| `.script/foxglove-image` | **新增** | 通用 JPEG 转码入口 |
+| `rmcs_ws/src/rmcs_bringup/config/dual-sentry-tag-test.yaml` | **新增** | 标签测试专用配置：不加载 `AutoAimComponent`（省 CPU）、采集 30fps、`publish_divider: 10`，其余与 dual-sentry 一致（提高相机/标签画面帧率） |
+| `.script/foxglove` | 改 | 透传 foxglove_bridge launch 参数（`max_qos_depth`/`send_buffer_limit` 等延迟调优） |
+| `.script/tag-stream` | 改 | 支持 `tag-stream [port] [image_topic]`；说明 5000=装甲板自瞄流、5001=标签识别、5002=印记统计 |
+| `foxglove/tag_detect.sdp` / `foxglove/tag_impact.sdp` | **新增** | 端口 5001 / 5002 的 RTP/JPEG SDP（宿主机 ffplay 看标签识别 / 印记统计画面） |
+
+### 要点
+
+- **不删除既有代码**：`SimpleGimbalController` 的 `/auto_aim/*` 装甲板自瞄原样保留，标签瞄准只是新增一条更高优先级的可选分支；
+  `tag_detect.py` 仅做加法（压缩图输出、QoS、OpenCV 兼容层），`tag-test.yaml`、`tag-debug` 等原有调试链路未改。
+- **标签瞄准链路**：`tag_detect.py`（ArUco）→ `/tag_detect/markers` → `TagAimComponent`（内部 `/tf` 换算到 `odom_imu`）→ `/tag_aim/*`
+  → `SimpleGimbalController` 把 `pitch_link` 的 +x（枪口）对准标签中心；方向按「枪口原点 → 标签位置」计算，扣除相机安装平移。
+  代码内**不做火控**（不预测、不算弹道、不发弹）。
+- **刷新率**：相机帧 60fps → `camera_preview` 30fps 预览 → `tag_detect` 30Hz → 云台 1kHz 闭环；标签瞄准的延迟主要来自预览帧率。
+- **印记统计**：标签四角单应 → 标签坐标系俯视图（x 右、y 上、原点=标签中心，mm）；默认按亮度找暗斑并用理想图案掩膜排除印刷黑格；
+  `--reference` 干净标签照片做差可检出黑格上的印记（孔洞变亮/变暗）。ArUco 解码被印记破坏时回退「标签外框 + 理想图案打分」定位。
+  输出命中数、`mean_mm`、`std_mm`、`var_mm2`（无偏）、`cov_mm2`、`corr`、径向 RMS、1σ 椭圆，并可 `--json`/`--csv`。
+
+### 验证
+
+- 宿主机 `colcon build --packages-up-to rmcs_camera_preview`（ROS 2 + g++15，`-Wall -Wextra -Wpedantic`）→ **rmcs_camera_preview 编译通过、无 warning**；
+  `nm -C librmcs_camera_preview_component.so` 含 `registerPlugin<rmcs::TagAimComponent, ...>`，`plugins.xml` 与安装产物一致。
+- `simple_gimbal_controller.cpp` 用 rmcs_core 的 `compile_commands.json` 原样命令编译 → **EXIT=0、无 warning**。
+  （宿主机缺 `mavlink` 头导致 rmcs_core 里 `px4_vision_bridge.cpp` 编译失败，与本改动无关；rmcs_core 其余文件未受影响。）
+- `tag_impact_stats.py`：用合成标签照片（含透视/模糊/噪声/旋转/多标签/17mm 大印记破坏编码）验证：
+  定位（含回退）通过、印记坐标误差 ≈0.1mm（未被黑格遮挡的印记），均值/方差/协方差/椭圆输出与 JSON/CSV 格式正确。
+- `dual-sentry.yaml`：`yaml.safe_load` 通过，**26 个组件**，`tag_aim` 参数块齐全。
+- `python3 -m py_compile`、`bash -n` 通过。
+
+> 待实机验证：标签瞄准闭环（云台朝向、收敛时间、相机安装旋转偏差）、复写纸实测印记的检测率与统计口径。
+
+---
+
 ## 使用方式
 
 1. 先读 `prompts/00-prompt-v1.md` 与 `plans/00-master-plan.md`（`§9.1` 为已确认决策）。

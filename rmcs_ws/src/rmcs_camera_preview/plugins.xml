@@ -2,4 +2,7 @@
   <class type="rmcs::CameraPreviewComponent" base_class_type="rmcs_executor::Component">
     <description>Publishes capturer CameraFrame events as sensor_msgs/Image for Foxglove preview.</description>
   </class>
+  <class type="rmcs::TagAimComponent" base_class_type="rmcs_executor::Component">
+    <description>Converts ArUco tag poses from the tag_detect node into a gimbal aim direction for visual-tag aiming (no fire control).</description>
+  </class>
 </library>

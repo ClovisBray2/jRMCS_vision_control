@@ -1,5 +1,22 @@
 #!/bin/bash
-
+# 启动 Foxglove Bridge（默认 ws://0.0.0.0:8765）。
+#
+# 用法:
+#   foxglove                    # 默认端口 8765
+#   foxglove port:=8766         # 追加任意 foxglove_bridge launch 参数
+#
+# 画面延迟调优（可选，视环境而定）：
+#   foxglove max_qos_depth:=1 send_buffer_limit:=2000000
+#   - max_qos_depth：把 bridge 端订阅队列压到 1（默认 25），避免图像消息积压导致延迟爬升；
+#   - send_buffer_limit：每个客户端的 websocket 发送缓冲（字节，默认 10000000），
+#     带宽紧张时可减小，让 bridge 丢旧帧而不是越积越多。
+#   前提：这些参数要在你的 foxglove_bridge 版本里存在（jazzy 的 3.x 一般都有；
+#   如果 launch 报 "unknown argument"，去掉即可，不影响其它功能）。
+#
+# 看相机/标签画面的正确姿势（详见 rmcs_camera_preview/README.md）：
+#   Foxglove 的 Image 面板请订阅 JPEG 压缩话题（如 /tag_detect/annotated/compressed），
+#   不要订阅 sensor_msgs/Image 原图——720x540 一帧约 1.1MB，30fps 就是 ~35MB/s，
+#   websocket 会严重积压，表现为帧率极低、延迟极高。
 source ~/env_setup.bash
 
-ros2 launch foxglove_bridge foxglove_bridge_launch.xml port:=8765
+ros2 launch foxglove_bridge foxglove_bridge_launch.xml port:=8765 "$@"
