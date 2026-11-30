@@ -1,10 +1,16 @@
 #!/bin/bash
 
-source ~/env_setup.bash
-
-if [ -z "${RMCS_ROBOT_TYPE}" ]; then
-    echo "Error: Please set robot type first (e.g. 'set-robot sentry')."
+if (( $# > 1 )); then
+    echo "Usage: launch-rmcs [robot-type]" >&2
     exit 1
 fi
 
-ros2 launch rmcs_bringup rmcs.launch.py robot:=${RMCS_ROBOT_TYPE}
+source ~/env_setup.bash
+
+robot_type="${1:-${RMCS_ROBOT_TYPE}}"
+if [[ -z "${robot_type}" ]]; then
+    echo "Error: Pass a robot type to launch-rmcs or configure one with set-robot." >&2
+    exit 1
+fi
+
+exec ros2 launch rmcs_bringup rmcs.launch.py "robot:=${robot_type}"

@@ -103,7 +103,14 @@ build-rmcs-cross --target-arch amd64
 launch-rmcs
 ```
 
-在本机上运行代码。在首次运行代码前，需要调用 `set-robot` 脚本设置机器人类型。
+在本机上运行代码。可以先用 `set-robot` 保存默认机器人类型，再直接使用 `launch-rmcs`。
+
+也可以在启动时直接指定机器人类型。单独调试 CAN1 上的 GM6020 时，构建控制和启动所需的包，然后选择 `mini_infantry1` 配置。
+
+```bash
+build-rmcs --packages-up-to rmcs_core rmcs_bringup
+launch-rmcs mini_infantry1
+```
 
 #### 确认设备接入
 

@@ -1,0 +1,28 @@
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::MiniInfantry1 -> mini_infantry1_hardware
+
+mini_infantry1_hardware:
+  ros__parameters:
+    # Leave empty when exactly one compatible C board is connected over USB.
+    board_serial: ""
+    # Set to the local keyboard's readable Linux evdev device.
+    keyboard_device: "/dev/input/by-id/usb-_VGN_Neon68_Extreme-event-kbd"
+
+    # Position error in rad, output in rad/s. The controller caps output at 100 rpm.
+    angle_pid:
+      kp: 6.0
+      ki: 0.0
+      kd: 0.0
+
+    # Speed error in rad/s, output on DjiMotor's voltage-command scale.
+    speed_pid:
+      kp: 0.08
+      ki: 0.0006
+      kd: 0.0
+      integral_min: -1800.0
+      integral_max: 1800.0
+      output_min: -1.2
+      output_max: 1.2

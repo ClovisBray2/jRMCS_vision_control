@@ -145,9 +145,7 @@ public:
         if (can_data.size() != 8) [[unlikely]]
             return;
         can_data_.store(CanPacket8{can_data}, std::memory_order_relaxed);
-
-        *alive_output_ = true;
-        alive_watchdog_.reset(50);
+        status_received_.store(true, std::memory_order_release);
     }
 
     static constexpr auto recv_id(Type type, std::uint8_t index) -> std::uint32_t {
@@ -182,6 +180,8 @@ public:
     }
 
     void update_status() {
+        // Publish liveness and tick the watchdog on the executor thread.
+        const bool status_received = status_received_.exchange(false, std::memory_order_acquire);
         const auto feedback =
             std::bit_cast<DjiMotorFeedback>(can_data_.load(std::memory_order::relaxed));
 
@@ -214,7 +214,10 @@ public:
         // Torque unit: N*m
         torque_ = raw_current_to_torque_coefficient_ * static_cast<double>(feedback.current);
 
-        if (alive_watchdog_.tick()) {
+        if (status_received) {
+            *alive_output_ = true;
+            alive_watchdog_.reset(50);
+        } else if (alive_watchdog_.tick()) {
             *alive_output_ = false;
             RCLCPP_WARN(
                 rclcpp::get_logger("HW_Diag"), "Dji motor %s offline!", name_prefix_.c_str());
@@ -260,6 +263,7 @@ public:
     double torque() const { return torque_; }
     double max_torque() const { return max_torque_; }
     double temperature() const { return temperature_; }
+    bool alive() const { return *alive_output_; }
 
 private:
     struct alignas(uint64_t) DjiMotorFeedback {
@@ -274,6 +278,7 @@ private:
     std::uint8_t id_ = 0;
     std::string name_prefix_;
     std::atomic<CanPacket8> can_data_;
+    std::atomic<bool> status_received_{false};
     rmcs_utility::TickTimer alive_watchdog_;
 
     static constexpr int kRawAngleMax = 8192;
