@@ -10,14 +10,16 @@ mini_infantry1_hardware:
     board_serial: ""
     # Set to the local keyboard's readable Linux evdev device.
     keyboard_device: "/dev/input/by-id/usb-_VGN_Neon68_Extreme-event-kbd"
+    # CAN1 上 ID 4 电机的目标转速大小（rpm），由上、下方向键控制。
+    target_speed_rpm: 100.0
 
-    # Position error in rad, output in rad/s. The controller caps output at 100 rpm.
+    # ID 4 锁角外环，角度误差单位为 rad，输出为目标角速度（rad/s）。
     angle_pid:
       kp: 6.0
       ki: 0.0
       kd: 0.0
 
-    # Speed error in rad/s, output on DjiMotor's voltage-command scale.
+    # ID 4 速度内环，速度误差单位为 rad/s，输出采用驱动的电压控制标度。
     speed_pid:
       kp: 0.08
       ki: 0.0006
@@ -26,3 +28,25 @@ mini_infantry1_hardware:
       integral_max: 1800.0
       output_min: -1.2
       output_max: 1.2
+
+    # CAN1 上 ID 2 的独立配置。左键为正转，右键为反转，两键松开时锁住当前角度。
+    motor_2:
+      # 方向键的目标转速大小（rpm），填正数。也用于限制锁角时的目标角速度。
+      target_speed_rpm: 100.0
+
+      # 锁角外环 PID，输入角度误差（rad），输出目标角速度（rad/s）。
+      angle_pid:
+        kp: 6.0
+        ki: 0.0
+        kd: 0.0
+
+      # 速度内环 PID，输入速度误差（rad/s），输出电压控制量。
+      speed_pid:
+        kp: 0.08
+        ki: 0.0006
+        kd: 0.0
+        integral_min: -1800.0  # 积分累积下限
+        integral_max: 1800.0  # 积分累积上限
+        # 速度环输出下限和上限，采用驱动的电压控制等效量。
+        output_min: -1.2
+        output_max: 1.2
