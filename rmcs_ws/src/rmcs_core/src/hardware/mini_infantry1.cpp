@@ -8,6 +8,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 #include <fcntl.h>
@@ -56,9 +57,9 @@ public:
             return (pressed[key / kWordBits] & (1UL << (key % kWordBits))) != 0;
         };
         return {
-            // 交换 KEY_UP 和 KEY_DOWN 可反转 4 号电机的按键方向。
+            // 交换 KEY_UP 和 KEY_DOWN 可反转 1 号电机的按键方向。
             .vertical =
-                static_cast<int>(is_pressed(KEY_UP)) - static_cast<int>(is_pressed(KEY_DOWN)),
+                static_cast<int>(is_pressed(KEY_DOWN)) - static_cast<int>(is_pressed(KEY_UP)),
             .horizontal =
                 static_cast<int>(is_pressed(KEY_LEFT)) - static_cast<int>(is_pressed(KEY_RIGHT)),
         };
@@ -72,28 +73,64 @@ private:
 
 class MiniInfantry1
     : public rmcs_executor::Component
-    , public rclcpp::Node
-    , private librmcs::board::CBoard::Callback {
+    , public rclcpp::Node {
 public:
     MiniInfantry1()
         : Node{
               get_component_name(),
               rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true)}
+        , board_mode_{read_board_mode(*this)}
         , keyboard_{get_parameter("keyboard_device").as_string()}
         , command_{create_partner_component<Command>(get_component_name() + "_command", *this)}
-        , motor_4_{*this, *command_, "/gm6020", "", 4}
-        , motor_2_{*this, *command_, "/gm6020_2", "motor_2.", 2}
-        , board_{*this, get_parameter("board_serial").as_string()} {}
+        , motor_1_{*this, *command_, "/gm6020", "", 1}
+        , motor_2_{*this, *command_, "/gm6020_2", "motor_2.", 2} {
+        const auto serial_1 = get_parameter_or("board_serial", std::string{});
+        const auto serial_2 = get_parameter_or("motor_2.board_serial", std::string{});
+        if (board_mode_ == BoardMode::kBoth && !serial_2.empty()
+            && (serial_1.empty() || serial_1 == serial_2))
+            throw std::invalid_argument(
+                "Two C boards require distinct board_serial and motor_2.board_serial values");
+
+        const bool shared_board = board_mode_ == BoardMode::kBoth && serial_2.empty();
+        if (board_mode_ != BoardMode::kBoard2)
+            board_1_ = std::make_unique<CanBoard>(
+                serial_1, motor_1_.motor(), shared_board ? &motor_2_.motor() : nullptr);
+        if (board_mode_ != BoardMode::kBoard1 && !shared_board)
+            board_2_ = std::make_unique<CanBoard>(serial_2, motor_2_.motor());
+    }
 
     void update() override {
         const auto [vertical, horizontal] = keyboard_.directions();
         if (!vertical)
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Cannot read arrow keys");
-        motor_4_.update(vertical);
-        motor_2_.update(horizontal);
+        if (board_mode_ != BoardMode::kBoard2) {
+            motor_1_.update(vertical);
+            RCLCPP_INFO_THROTTLE(
+                get_logger(), *get_clock(), 2000, "GM6020 ID 1 CAN1 feedback: %s",
+                motor_1_.motor().alive() ? "0x205 received" : "no recent 0x205");
+        }
+        if (board_mode_ != BoardMode::kBoard1) {
+            motor_2_.update(horizontal);
+            RCLCPP_INFO_THROTTLE(
+                get_logger(), *get_clock(), 2000, "GM6020 ID 2 CAN1 feedback: %s",
+                motor_2_.motor().alive() ? "0x206 received" : "no recent 0x206");
+        }
     }
 
 private:
+    enum class BoardMode { kBoth, kBoard1, kBoard2 };
+
+    static BoardMode read_board_mode(rclcpp::Node& node) {
+        const auto mode = node.get_parameter_or("board_mode", std::string{"both"});
+        if (mode == "both")
+            return BoardMode::kBoth;
+        if (mode == "board1")
+            return BoardMode::kBoard1;
+        if (mode == "board2")
+            return BoardMode::kBoard2;
+        throw std::invalid_argument("board_mode must be both, board1, or board2: " + mode);
+    }
+
     class Command : public rmcs_executor::Component {
     public:
         explicit Command(MiniInfantry1& hardware)
@@ -176,26 +213,52 @@ private:
         device::DjiMotor motor_;
     };
 
-    void can_receive_callback(const Spec::Can& can, const View::Can& data) override {
-        if (can != Spec::kCans.kCan1 || data.is_extended_can_id || data.is_remote_transmission)
-            return;
-        if (!motor_4_.motor().match_then_store_status(data.can_id, data.can_data))
-            motor_2_.motor().match_then_store_status(data.can_id, data.can_data);
-    }
+    class CanBoard final : public librmcs::board::CBoard::Callback {
+    public:
+        CanBoard(
+            std::string_view serial, device::DjiMotor& motor,
+            device::DjiMotor* shared_motor = nullptr)
+            : motor_{motor}
+            , shared_motor_{shared_motor}
+            , board_{*this, serial} {}
+
+        void command_update() {
+            // The GM6020 voltage frame sends zero for every slot without an assigned motor.
+            auto packet = device::CanPacket8{0};
+            packet << motor_;
+            if (shared_motor_)
+                packet << *shared_motor_;
+            board_.start_transmit().can_transmit(
+                Spec::kCans.kCan1, {.can_id = motor_.send_id(), .can_data = packet.as_bytes()});
+        }
+
+    private:
+        void can_receive_callback(const Spec::Can& can, const View::Can& data) override {
+            if (can != Spec::kCans.kCan1 || data.is_extended_can_id || data.is_remote_transmission)
+                return;
+            if (!motor_.match_then_store_status(data.can_id, data.can_data) && shared_motor_)
+                shared_motor_->match_then_store_status(data.can_id, data.can_data);
+        }
+
+        device::DjiMotor& motor_;
+        device::DjiMotor* shared_motor_;
+        librmcs::board::CBoard board_;
+    };
 
     void command_update() {
-        auto packet = device::CanPacket8{0};
-        packet << motor_4_.motor() << motor_2_.motor();
-        board_.start_transmit().can_transmit(
-            Spec::kCans.kCan1,
-            {.can_id = motor_4_.motor().send_id(), .can_data = packet.as_bytes()});
+        if (board_1_)
+            board_1_->command_update();
+        if (board_2_)
+            board_2_->command_update();
     }
 
+    const BoardMode board_mode_;
     ArrowKeys keyboard_;
     std::shared_ptr<Command> command_;
-    MotorControl motor_4_;
+    MotorControl motor_1_;
     MotorControl motor_2_;
-    librmcs::board::CBoard board_;
+    std::unique_ptr<CanBoard> board_1_;
+    std::unique_ptr<CanBoard> board_2_;
 };
 
 } // namespace rmcs_core::hardware
