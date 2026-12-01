@@ -1,3 +1,5 @@
+前情提要：[全文件使用说明书](https://github.com/ClovisBray2/jRMCS_vision_control/blob/Auto_Aim/docs/zh-cn/%E6%96%B0%E6%89%8B%E5%85%A5%E9%97%A8-%E9%98%85%E8%AF%BB%E4%B8%8E%E6%93%8D%E4%BD%9C%E6%89%8B%E5%86%8C.md)
+
 # jRMCS
 JGROBO modified version of RMCS.
 RoboMaster Control System based on ROS2.
