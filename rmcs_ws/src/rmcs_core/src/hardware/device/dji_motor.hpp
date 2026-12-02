@@ -44,6 +44,7 @@ public:
         Config& set_reduction_ratio(double value) { return reduction_ratio = value, *this; }
         Config& set_reversed() { return reversed = true, *this; }
         Config& enable_multi_turn_angle() { return multi_turn_angle_enabled = true, *this; }
+        Config& set_raw_command_max(std::uint16_t value) { return raw_command_max = value, *this; }
 
         Type motor_type;
         std::uint8_t id;
@@ -51,6 +52,7 @@ public:
         double reduction_ratio;
         bool reversed;
         bool multi_turn_angle_enabled;
+        std::uint16_t raw_command_max = 0;
     };
 
     DjiMotor(
@@ -131,6 +133,8 @@ public:
         raw_current_to_torque_coefficient_ =
             sign * config.reduction_ratio * torque_constant / raw_current_max * current_max;
         torque_to_raw_current_coefficient_ = 1 / raw_current_to_torque_coefficient_;
+        if (config.raw_command_max != 0)
+            torque_to_raw_current_coefficient_ *= config.raw_command_max / raw_current_max;
 
         max_torque_ = 1 * config.reduction_ratio * torque_constant * current_max;
 

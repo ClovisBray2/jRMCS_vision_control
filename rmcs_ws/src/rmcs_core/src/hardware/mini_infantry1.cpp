@@ -30,24 +30,34 @@ namespace rmcs_core::hardware {
 
 namespace {
 
-class ArrowKeys {
+double read_number_parameter(rclcpp::Node& node, const std::string& name, double default_value) {
+    if (!node.has_parameter(name))
+        node.declare_parameter<double>(name, default_value);
+    const auto value = node.get_parameter(name);
+    return value.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER
+             ? static_cast<double>(value.as_int())
+             : value.as_double();
+}
+
+class Keyboard {
 public:
-    struct Directions {
+    struct State {
         std::optional<int> vertical;
         std::optional<int> horizontal;
+        std::optional<int> space;
     };
 
-    explicit ArrowKeys(const std::string& path)
+    explicit Keyboard(const std::string& path)
         : fd_(::open(path.c_str(), O_RDONLY | O_CLOEXEC)) {
         if (fd_ < 0)
             throw std::system_error(errno, std::generic_category(), "Cannot open keyboard " + path);
     }
 
-    ArrowKeys(const ArrowKeys&) = delete;
-    ArrowKeys& operator=(const ArrowKeys&) = delete;
-    ~ArrowKeys() { ::close(fd_); }
+    Keyboard(const Keyboard&) = delete;
+    Keyboard& operator=(const Keyboard&) = delete;
+    ~Keyboard() { ::close(fd_); }
 
-    Directions directions() const {
+    State read() const {
         constexpr auto kWordBits = std::numeric_limits<unsigned long>::digits;
         std::array<unsigned long, KEY_DOWN / kWordBits + 1> pressed{};
         if (::ioctl(fd_, EVIOCGKEY(sizeof(pressed)), pressed.data()) < 0)
@@ -62,6 +72,7 @@ public:
                 static_cast<int>(is_pressed(KEY_DOWN)) - static_cast<int>(is_pressed(KEY_UP)),
             .horizontal =
                 static_cast<int>(is_pressed(KEY_LEFT)) - static_cast<int>(is_pressed(KEY_RIGHT)),
+            .space = static_cast<int>(is_pressed(KEY_SPACE)),
         };
     }
 
@@ -91,18 +102,38 @@ public:
             throw std::invalid_argument(
                 "Two C boards require distinct board_serial and motor_2.board_serial values");
 
+        if (board_mode_ != BoardMode::kBoard1 && get_parameter_or("m2006.enabled", false)) {
+            if (serial_2.empty())
+                throw std::invalid_argument("m2006.enabled requires motor_2.board_serial");
+
+            const auto can_id = get_parameter_or("m2006.can_id", std::int64_t{5});
+            // ID 6 would share both the feedback ID and the command slot with GM6020 ID 2.
+            if (can_id != 5 && can_id != 7 && can_id != 8)
+                throw std::invalid_argument("m2006.can_id must be 5, 7, or 8 on C board 2 CAN1");
+            auto config = device::DjiMotor::Config{
+                device::DjiMotor::Type::kM2006, static_cast<std::uint8_t>(can_id)};
+            config.set_raw_command_max(10000); // C610 command value for 10 A.
+            if (get_parameter_or("m2006.reversed", false))
+                config.set_reversed();
+
+            motor_m2006_.emplace(*this, *command_, "/m2006", "m2006.", config, 50.0);
+            motor_m2006_->set_torque_limit(
+                read_number_parameter(*this, "m2006.torque_limit_nm", 0.3));
+        }
+
         const bool shared_board = board_mode_ == BoardMode::kBoth && serial_2.empty();
         if (board_mode_ != BoardMode::kBoard2)
             board_1_ = std::make_unique<CanBoard>(
                 serial_1, motor_1_.motor(), shared_board ? &motor_2_.motor() : nullptr);
         if (board_mode_ != BoardMode::kBoard1 && !shared_board)
-            board_2_ = std::make_unique<CanBoard>(serial_2, motor_2_.motor());
+            board_2_ = std::make_unique<CanBoard>(
+                serial_2, motor_2_.motor(), motor_m2006_ ? &motor_m2006_->motor() : nullptr);
     }
 
     void update() override {
-        const auto [vertical, horizontal] = keyboard_.directions();
+        const auto [vertical, horizontal, space] = keyboard_.read();
         if (!vertical)
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Cannot read arrow keys");
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Cannot read keyboard");
         if (board_mode_ != BoardMode::kBoard2) {
             motor_1_.update(vertical);
             RCLCPP_INFO_THROTTLE(
@@ -114,6 +145,14 @@ public:
             RCLCPP_INFO_THROTTLE(
                 get_logger(), *get_clock(), 2000, "GM6020 ID 2 CAN1 feedback: %s",
                 motor_2_.motor().alive() ? "0x206 received" : "no recent 0x206");
+        }
+        if (motor_m2006_) {
+            motor_m2006_->update(space);
+            const auto& motor = motor_m2006_->motor();
+            RCLCPP_INFO_THROTTLE(
+                get_logger(), *get_clock(), 2000, "M2006 ID %u CAN1 feedback 0x%03X: %s",
+                static_cast<unsigned>(motor.id()), static_cast<unsigned>(motor.recv_id()),
+                motor.alive() ? "received" : "no recent feedback");
         }
     }
 
@@ -147,21 +186,46 @@ private:
         MotorControl(
             MiniInfantry1& hardware, Command& command, const std::string& interface_prefix,
             const std::string& parameter_prefix, std::uint8_t id)
-            : jog_velocity_{read_jog_velocity(hardware, parameter_prefix + "target_speed_rpm")}
-            , angle_pid_{controller::pid::make_pid_calculator(
-                  hardware, parameter_prefix + "angle_pid.", 6.0, 0.0, 0.0)}
+            : MotorControl{
+                  hardware,
+                  command,
+                  interface_prefix,
+                  parameter_prefix,
+                  device::DjiMotor::Config{device::DjiMotor::Type::kGM6020Voltage, id}
+                      .enable_multi_turn_angle(),
+                  100.0} {
+            angle_pid_.emplace(
+                controller::pid::make_pid_calculator(
+                    hardware, parameter_prefix + "angle_pid.", 6.0, 0.0, 0.0));
+            angle_pid_->output_min = -jog_velocity_;
+            angle_pid_->output_max = jog_velocity_;
+        }
+
+        MotorControl(
+            MiniInfantry1& hardware, Command& command, const std::string& interface_prefix,
+            const std::string& parameter_prefix, const device::DjiMotor::Config& config,
+            double default_speed_rpm)
+            : jog_velocity_{read_jog_velocity(
+                  hardware, parameter_prefix + "target_speed_rpm", default_speed_rpm)}
             , speed_pid_{controller::pid::make_pid_calculator(
                   hardware, parameter_prefix + "speed_pid.", 0.08, 0.0006, 0.0)}
-            , motor_{
-                  hardware, command, interface_prefix,
-                  device::DjiMotor::Config{device::DjiMotor::Type::kGM6020Voltage, id}
-                      .enable_multi_turn_angle()} {
-            angle_pid_.output_min = -jog_velocity_;
-            angle_pid_.output_max = jog_velocity_;
+            , motor_{hardware, command, interface_prefix, config} {
             if (!(speed_pid_.output_min <= speed_pid_.output_max))
                 throw std::invalid_argument(
                     parameter_prefix + "speed_pid.output_min must be <= output_max");
+            if (!(speed_pid_.integral_min <= speed_pid_.integral_max))
+                throw std::invalid_argument(
+                    parameter_prefix + "speed_pid.integral_min must be <= integral_max");
             hardware.register_output(interface_prefix + "/control_torque", control_torque_, 0.0);
+        }
+
+        void set_torque_limit(double torque_limit) {
+            if (!(torque_limit >= 0.0 && torque_limit <= motor_.max_torque()))
+                throw std::invalid_argument(
+                    "m2006.torque_limit_nm must be between 0 and the driver torque limit ("
+                    + std::to_string(motor_.max_torque()) + " N*m)");
+            speed_pid_.output_min = -torque_limit;
+            speed_pid_.output_max = torque_limit;
         }
 
         void update(std::optional<int> direction) {
@@ -170,19 +234,21 @@ private:
                 direction.reset();
 
             if (direction != last_direction_) {
-                angle_pid_.reset();
+                if (angle_pid_) {
+                    angle_pid_->reset();
+                    hold_angle_ = motor_.angle();
+                }
                 speed_pid_.reset();
-                hold_angle_ = motor_.angle();
                 last_direction_ = direction;
             }
 
-            if (!direction) {
+            if (!direction || (*direction == 0 && !angle_pid_)) {
                 *control_torque_ = 0.0;
                 return;
             }
 
             const double target_velocity = *direction == 0
-                                             ? angle_pid_.update(hold_angle_ - motor_.angle())
+                                             ? angle_pid_->update(hold_angle_ - motor_.angle())
                                              : *direction * jog_velocity_;
             *control_torque_ = speed_pid_.update(target_velocity - motor_.velocity());
         }
@@ -190,14 +256,9 @@ private:
         device::DjiMotor& motor() { return motor_; }
 
     private:
-        static double read_jog_velocity(rclcpp::Node& node, const std::string& parameter_name) {
-            if (!node.has_parameter(parameter_name))
-                node.declare_parameter<double>(parameter_name, 100.0);
-
-            const auto speed = node.get_parameter(parameter_name);
-            const double rpm = speed.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER
-                                 ? static_cast<double>(speed.as_int())
-                                 : speed.as_double();
+        static double read_jog_velocity(
+            rclcpp::Node& node, const std::string& parameter_name, double default_speed_rpm) {
+            const double rpm = read_number_parameter(node, parameter_name, default_speed_rpm);
             const double velocity = rpm * (2.0 * std::numbers::pi / 60.0);
             if (!std::isfinite(velocity) || velocity <= 0.0)
                 throw std::invalid_argument(parameter_name + " must be finite and positive");
@@ -205,7 +266,7 @@ private:
         }
 
         const double jog_velocity_;
-        controller::pid::PidCalculator angle_pid_;
+        std::optional<controller::pid::PidCalculator> angle_pid_;
         controller::pid::PidCalculator speed_pid_;
         std::optional<int> last_direction_;
         double hold_angle_ = 0.0;
@@ -223,7 +284,7 @@ private:
             , board_{*this, serial} {}
 
         void command_update() {
-            // The GM6020 voltage frame sends zero for every slot without an assigned motor.
+            // Motors on this board share the 0x1FF frame; unassigned slots remain zero.
             auto packet = device::CanPacket8{0};
             packet << motor_;
             if (shared_motor_)
@@ -253,10 +314,11 @@ private:
     }
 
     const BoardMode board_mode_;
-    ArrowKeys keyboard_;
+    Keyboard keyboard_;
     std::shared_ptr<Command> command_;
     MotorControl motor_1_;
     MotorControl motor_2_;
+    std::optional<MotorControl> motor_m2006_;
     std::unique_ptr<CanBoard> board_1_;
     std::unique_ptr<CanBoard> board_2_;
 };

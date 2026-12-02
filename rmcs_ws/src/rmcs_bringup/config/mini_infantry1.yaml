@@ -6,8 +6,8 @@ rmcs_executor:
 
 mini_infantry1_hardware:
   ros__parameters:
-    # 板卡模式：board1 只运行 ID 1（上下键），board2 只运行 ID 2（左右键），both 同时运行两台。
-    board_mode: "both"
+    # 板卡模式：board1 运行 ID 1（上下键），board2 运行 ID 2（左右键）和 M2006（空格），both 运行两块板。
+    board_mode: "board2"
 
     # ID 1 电机所在 C 板的 USB 序列号。只有一块兼容 C 板时可留空自动选板。
     board_serial: "D4-CDEA-E7A7-6B0C-CAFD-ED52-DF91"
@@ -57,3 +57,20 @@ mini_infantry1_hardware:
         # 速度环输出下限和上限，采用驱动的电压控制等效量。
         output_min: -1.2
         output_max: 1.2
+
+    # M2006 P36 + C610 接在第二块 C 板的 CAN1，使用 motor_2.board_serial 选板。
+    m2006:
+      enabled: true  # 空格按住时运行，松开时输出零转矩。
+      # 须与 C610 实物设置一致。ID 5 使用 0x205 反馈，第二块板的 CAN1 上须由 C610 独占。
+      can_id: 5
+      target_speed_rpm: 100.0  # 减速箱输出轴目标转速，单位 rpm，填正数。
+      reversed: true  # 改为 true 反转。
+      torque_limit_nm: 0.3  # 速度 PID 的双向输出轴转矩指令上限，单位 N·m。
+
+      # 速度误差单位为 rad/s，PID 输出转矩指令。
+      speed_pid:
+        kp: 0.05
+        ki: 0.0002
+        kd: 0.0
+        integral_min: -1000.0
+        integral_max: 1000.0
