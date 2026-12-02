@@ -6,7 +6,7 @@ rmcs_executor:
 
 mini_infantry1_hardware:
   ros__parameters:
-    # 板卡模式：board1 运行 ID 1（上下键），board2 运行 ID 2（左右键）和 M2006（空格），both 运行两块板。
+    # 板卡模式：board1 运行 GM6020 ID 1（上下键），board2 运行 GM6020 ID 2（左右键）、M2006（空格）和底盘（WASD），both 运行两块板。
     board_mode: "board2"
 
     # ID 1 电机所在 C 板的 USB 序列号。只有一块兼容 C 板时可留空自动选板。
@@ -32,7 +32,7 @@ mini_infantry1_hardware:
       output_min: -1.2
       output_max: 1.2
 
-    # CAN1 上 ID 2 的独立配置。左键为正转，右键为反转，两键松开时锁住当前角度。
+    # 云台 yaw 轴（CAN1 GM6020 ID 2）。左键为正转，右键为反转，两键松开时锁角。
     motor_2:
       # ID 2 所在 C 板的 USB 序列号。留空时，both 模式共用第一块板，board2 模式自动选唯一接入的板。
       board_serial: "D4-64F9-ABFB-B780-6C7E-FF47-6E93"
@@ -74,3 +74,39 @@ mini_infantry1_hardware:
         kd: 0.0
         integral_min: -1000.0
         integral_max: 1000.0
+
+    # 四个 M3508 + C620 共用第二块 C 板的 CAN1，通过 0x200 组帧控制。
+    chassis:
+      enabled: true  # 只按一个 WASD 方向键时行驶，松开或同时按多个时锁角。
+      target_output_speed_rpm: 50.0  # 减速箱输出轴目标转速上限（rpm）。
+
+      yaw_follow:
+        enabled: true  # WASD 以云台当前朝向作为前方。
+        # 云台对齐底盘正前方时，填写日志 yaw encoder raw 的值（0~8191）。
+        # -1 表示零点待标定，此时底盘保持锁角。修改后重启。
+        zero_encoder_count: 7608
+        # 俯视云台左转时若编码器计数随角度增加填 1，减少填 -1（忽略跨零点的回绕）。
+        direction: 1
+
+      # 底盘自身坐标系的四组轮向，用于将云台坐标系的指令分配到各轮。
+      # 按 CAN ID 1、2、3、4 排列，对应俯视图的右上、左上、左下、右下。
+      # 从输出轴朝机身看，1 为顺时针，-1 为逆时针。
+      motion_directions:
+        forward: [1, -1, -1, 1]   # W 前进
+        backward: [-1, 1, 1, -1]  # S 后退
+        left: [1, 1, -1, -1]      # A 左移
+        right: [-1, -1, 1, 1]     # D 右移
+
+      # 四轮共用 PID 参数，各轮独立计算。角度误差为 rad，输出目标角速度为 rad/s。
+      angle_pid:
+        kp: 0.05
+        ki: 0.0
+        kd: 0.0
+
+      # 速度误差为减速箱输出轴的 rad/s，输出为转矩指令。
+      speed_pid:
+        kp: 0.08
+        ki: 0.0006
+        kd: 0.0
+        integral_min: -200.0
+        integral_max: 200.0
