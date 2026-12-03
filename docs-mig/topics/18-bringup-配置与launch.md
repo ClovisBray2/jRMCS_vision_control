@@ -367,3 +367,16 @@ broadcaster::ValueBroadcaster -> value_broadcaster
 - **新增 `pid-tune-tool.yaml`（方案 B）**：替代 v3 已删除的 `PidTuneTool`，在 `hardware::DualInfantry` 上运行 `identification::SweptFrequencyController`（`/gimbal/pitch` 扫频）与 `identification::StaticTorqueTestController`（`/gimbal/top_yaw` 静态扭矩），`debug::ValueCollector` 落 CSV，`ValueBroadcaster` 转发调参信号。
 - **验证**：三份机型 config 各 24 组件、`pid-tune-tool.yaml` 5 组件，`yaml.safe_load` 均通过；坏模式 grep 干净；交叉编译全绿。
 - **提交**：`6efb71f`（三份机型 config）、`4402b23`（pid-tune-tool）。
+
+---
+
+## 阶段四补充（2026-11）：dual-sentry 接入视觉标签瞄准
+
+`dual-sentry.yaml` 变更（组件 24 → **26**）：
+
+- 新增 `- rmcs::TagAimComponent -> tag_aim` 与 `tag_aim:` 参数块（`markers_topic` / `target_id` / `min_distance` / `max_distance`
+  / `smoothing` / `deadband_deg` / `release_timeout` / `publish_marker` / `marker_topic` / `optical_frame`）。
+- `camera_preview.preview_fps` **15 → 30**：`tag_detect.py` 从 `/camera/image_raw` 取图，标签瞄准的刷新率受它限制；
+  Foxglove 带宽敏感时可调回 15（瞄准变慢）。
+- `gimbal_controller.tag_aim_requires_remote: false`：看到标签即接管云台（装车验证用）；设为 `true` 则需右键/右拨杆 UP。
+- 启动方式：`set-robot dual-sentry && launch-rmcs` + 另一终端 `tag-aim 0.12`（即 `tag-detect 0.12`）。

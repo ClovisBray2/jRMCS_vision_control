@@ -112,3 +112,49 @@ file:///workspaces/RMCS/rmcs_ws/install/share/rmcs_description/urdf/medium_feed_
 - **板卡 serial 不匹配**：核对 `mini-infantry.yaml` 里的 `board_serial_top_board` 与
   `lsusb -v -d 0d00:d401` 的 `iSerial` 是否一致。
 - **ROS_DOMAIN_ID**：`~/env_setup.bash` 未设置，默认 0；容器与宿主机若都要跑节点，保持一致。
+
+---
+
+## RTP 视频流（ffplay 观看）
+
+本目录的 `.sdp` 是给宿主机 `ffplay` 接收 RTP/JPEG 用的，每个端口一个文件：
+
+| SDP 文件 | 端口 | 内容 | 容器内先运行 |
+|---|---|---|---|
+| `auto_aim.sdp` | 5000 | 装甲板自瞄识别画面（`auto_aim_component` 自带可视化流） | `launch-rmcs`（dual-sentry 等含 `auto_aim_component` 的配置） |
+| `tag_detect.sdp` | 5001 | **视觉标签识别画面**（`/tag_detect/annotated`） | `tag-stream 5001` |
+| `tag_impact.sdp` | 5002 | **复写纸印记统计画面**（`/tag_impact/annotated`） | `tag-stream 5002 /tag_impact/annotated` |
+
+宿主机播放（注意 `.sdp` 路径换成你本机仓库路径）：
+
+```bash
+ffplay -x 1280 -y 720 -fflags nobuffer -flags low_delay -framedrop \
+  -protocol_whitelist file,udp,rtp -i ~/jRMCS/foxglove/tag_detect.sdp
+```
+
+> `dual-sentry.yaml` 会加载 `auto_aim_component`，它的可视化流固定占用 5000，
+> 所以标签识别/统计要分别用 5001/5002；若手头只有 `auto_aim.sdp`，复制一份把 `5000` 改成目标端口即可。
+
+---
+
+## Foxglove 里看相机 / 标签画面（不用 ffplay）
+
+Foxglove 的 Image 面板如果直接订阅 `sensor_msgs/Image` 原图，每帧原始像素会经 websocket
+传输：720x540 bgr8 一帧约 1.1 MB（30fps ≈ 35 MB/s），在 MiniPC/WiFi 上会表现为
+**帧率极低、延迟极高**。请订阅 JPEG 压缩话题（`sensor_msgs/CompressedImage`，一帧几十 KB）。
+
+| 想看的画面 | Image 面板选这个 topic | 启动条件 |
+|---|---|---|
+| 视觉标签识别画面 | `/tag_detect/annotated/compressed` | `tag-aim 0.12`（或 `tag-detect 0.12`） |
+| 相机原图 | `/camera/image_raw/compressed` | `foxglove-image /camera/image_raw` |
+| 装甲板自瞄画面 | `/autoaim/annotated_image/compressed` | `foxglove-image /autoaim/annotated_image` |
+| 复写纸印记统计画面 | `/tag_impact/annotated/compressed` | `tag-impact-live 0.12` |
+
+- `tag_detect.py` / `tag_impact_stats.py` 会自动发布自己的 `/tag_detect/annotated/compressed`
+  与 `/tag_impact/annotated/compressed`（默认 10fps、JPEG 75）。
+- 其它原始图像话题用通用转码：`foxglove-image <topic> [fps] [scale] [quality]`（输出 `<topic>/compressed`）。
+- 3D 面板固定帧 `odom_imu` 可看 `/tag_aim/marker`（标签位置）；Raw Messages 面板可看
+  `/tag_impact/stats`（实时统计 JSON）。
+- 起 bridge 时可收紧紧队列降低延迟：`foxglove max_qos_depth:=1 send_buffer_limit:=2000000`
+  （参数取决于 foxglove_bridge 版本，报 unknown argument 就去掉）。
+- 把 Foxglove 布局里原先订阅原图的 Image 面板改成压缩话题或删掉，否则原图流仍占带宽。

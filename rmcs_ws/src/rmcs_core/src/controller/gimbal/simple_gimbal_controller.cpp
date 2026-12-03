@@ -44,6 +44,10 @@ public:
         startup_hold_current_ = get_parameter_or("startup_hold_current", false); // 首次使能时"保持当前朝向"而不是"转到水平"
         startup_time_ = std::chrono::steady_clock::now();
 
+        // 视觉标签瞄准是否也要按住右键/右拨杆 UP（默认 false：看到标签就自动接管，
+        // 便于装车后验证「识别 + 瞄准」；比赛/实弹调试时可设为 true）。
+        tag_aim_requires_remote_ = get_parameter_or("tag_aim_requires_remote", false);
+
         for (const auto& motor_ : depond_motors_) {
             auto motor_alive_input = std::make_unique<InputInterface<bool>>();
             register_input(motor_ + "/alive", *motor_alive_input);
@@ -58,6 +62,13 @@ public:
 
         register_input("/auto_aim/should_control", auto_aim_should_control_, false);
         register_input("/auto_aim/control_direction", auto_aim_control_direction_, false);
+
+        // Visual-tag aiming (rmcs::TagAimComponent, e.g. the dual-sentry camera bring-up test).
+        // Optional: when no tag_aim producer exists, this path is simply never taken and the
+        // controller behaves exactly as before. This path only points the gimbal at an ArUco tag;
+        // it deliberately does not touch fire control / bullet feeding.
+        register_input("/tag_aim/should_control", tag_aim_should_control_, false);
+        register_input("/tag_aim/control_direction", tag_aim_control_direction_, false);
 
         register_output("/gimbal/yaw/control_angle_error", yaw_angle_error_, nan_);
         register_output("/gimbal/pitch/control_angle_error", pitch_angle_error_, nan_);
@@ -108,6 +119,24 @@ public:
         const auto valid_control =
             auto_aim_control_direction_.ready() && auto_aim_control_direction_->allFinite();
 
+        // Visual-tag aiming takes precedence over armour auto-aim while a tag is in view: the
+        // TagAimComponent publishes should_control=true only when it actually sees the tag, so
+        // without a tag (or with tag_aim not running) the gimbal falls through to the manual /
+        // armour auto-aim logic below. By default no remote input is required for tag aiming
+        // because the whole point of this mode is to verify that the gimbal can find and hold
+        // the tag; set `tag_aim_requires_remote: true` to require the same right-mouse /
+        // right-switch-UP intent as armour auto-aim.
+        const auto tag_aim_should_control =
+            tag_aim_should_control_.ready() && *tag_aim_should_control_;
+        const auto tag_aim_valid =
+            tag_aim_control_direction_.ready() && tag_aim_control_direction_->allFinite();
+        if (tag_aim_should_control && tag_aim_valid
+            && (!tag_aim_requires_remote_ || auto_aim_requested)) {
+            return two_axis_gimbal_solver.update(
+                TwoAxisGimbalSolver::SetControlDirection(
+                    OdomImu::DirectionVector(*tag_aim_control_direction_)));
+        }
+
         if (auto_aim_requested && should_control && valid_control) {
             return two_axis_gimbal_solver.update(
                 TwoAxisGimbalSolver::SetControlDirection(
@@ -146,6 +175,12 @@ private:
 
     InputInterface<bool> auto_aim_should_control_;
     InputInterface<Eigen::Vector3d> auto_aim_control_direction_;
+
+    // Optional visual-tag aiming inputs published by rmcs::TagAimComponent
+    // (rmcs_camera_preview; fed by tag_detect.py's /tag_detect/markers).
+    InputInterface<bool> tag_aim_should_control_;
+    InputInterface<Eigen::Vector3d> tag_aim_control_direction_;
+    bool tag_aim_requires_remote_ = false;
 
     TwoAxisGimbalSolver two_axis_gimbal_solver;
 

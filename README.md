@@ -1,3 +1,5 @@
+前情提要：[全文件使用说明书](https://github.com/ClovisBray2/jRMCS_vision_control/blob/Auto_Aim/docs/zh-cn/%E6%96%B0%E6%89%8B%E5%85%A5%E9%97%A8-%E9%98%85%E8%AF%BB%E4%B8%8E%E6%93%8D%E4%BD%9C%E6%89%8B%E5%86%8C.md)
+
 # jRMCS
 JGROBO modified version of RMCS.
 RoboMaster Control System based on ROS2.
@@ -12,6 +14,20 @@ RoboMaster Control System based on ROS2.
 main-jrmcs分支为本项目的主分支与默认分支，main分支保留用作于上游交互
 
 部分命令与内容需仔细辨别，不可直接复制，比如克隆仓库应拉取JROBO仓库而非ALLIANCE仓库。此处仍保留上游ALLIANCE战队地址便于其他操作。[回家的路](https://github.com/JinGangRobo/jRMCS/tree/main-jrmcs)
+
+## 新人必读
+
+第一次接触本项目、想系统了解代码结构 / 日常操作 / 视觉标签（ArUco）识别与瞄准的队友，先读这两份中文手册：
+
+- [新手入门：代码阅读与操作手册](docs/zh-cn/新手入门-阅读与操作手册.md)
+  —— 概念补课（ROS2 / rmcs_executor 组件 / 内部接口 vs ROS 话题 / TF / 相机链路）、目录地图、
+  推荐的代码阅读顺序、从零构建与运行、常用脚本速查、排障手册。
+- [复写纸统计：如何在终端日志里输出均值方差](docs/zh-cn/复写纸统计-终端输出均值方差.md)
+  —— 用 `tag-impact` / `tag-impact-live` 计算视觉标签弹着点的均值、方差、协方差与 1σ 椭圆，
+  以及 `ros2 topic echo /tag_impact/stats` 的 JSON 读法。
+
+相机/标签链路的细节（端口约定、Foxglove 低延迟画面、帧率优化）见
+[rmcs_camera_preview/README.md](rmcs_ws/src/rmcs_camera_preview/README.md)。
 
 ## Development
 

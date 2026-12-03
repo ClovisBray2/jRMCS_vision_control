@@ -3,7 +3,7 @@
 <package format="3">
   <name>rmcs_camera_preview</name>
   <version>0.1.0</version>
-  <description>Publish capturer CameraFrame events as sensor_msgs/Image for Foxglove preview.</description>
+  <description>Camera preview image bridge and visual-tag (ArUco) aim bridge for the sentry bring-up test.</description>
   <maintainer email="alliance@njust.edu.cn">alliance</maintainer>
   <license>MIT</license>
 
@@ -11,8 +11,11 @@
 
   <depend>rmcs_executor</depend>
   <depend>rmcs_msgs</depend>
+  <depend>rmcs_description</depend>
+  <depend>fast_tf</depend>
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
+  <depend>visualization_msgs</depend>
   <depend>pluginlib</depend>
 
   <export>

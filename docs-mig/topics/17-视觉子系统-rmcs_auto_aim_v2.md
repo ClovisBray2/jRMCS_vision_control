@@ -439,3 +439,20 @@ v3 只有单一 `config/config.yaml` + `config/executor.yaml`（无 per-robot �
 - 本地无相机、无 NPU（rknn 在 x86 不可用），移植后只能保证编译通过、无法验证行为，收益/风险比不佳。
 - 上表两个候选的移植点已在本节写明（`src/kernel/fire_control.cpp`、`src/module/tracker/model/robot.cpp`、新增 tracker `reset()` API），后续具备实机条件时可据此直接开工。
 - 机型参数的具体数值清单已在上文「PARAM」小节完整记录，后续需要时按 v3 的 `AUTOAIM_CONFIG` 覆盖结构重写即可，无需回读 v2 仓库。
+
+---
+
+## 阶段四补充（2026-11）：视觉标签识别 / 瞄准 / 复写纸统计
+
+与自瞄（装甲板）链路**并行、互不替换**的一套「视觉标签」调试链路，用于相机装车后的验证：
+
+- **识别**：沿用 `rmcs_camera_preview/scripts/tag_detect.py`（ArUco，`DICT_4X4_50`），发布 `/tag_detect/markers`（`camera` 光学系）。
+- **瞄准**：新增 `rmcs::TagAimComponent`（`rmcs_camera_preview/src/tag_aim.cpp`，`rmcs_executor` 插件）。
+  订阅 `/tag_detect/markers` → 内部 `/tf` 把标签中心换算到 `odom_imu` → 发布 `/tag_aim/{should_control,control_direction}`。
+  方向按「枪口原点（`muzzle_link`）→ 标签位置」计算，扣除 `PitchLink -> CameraLink` 的安装平移；
+  云台由 `SimpleGimbalController` 新增的可选分支接管（优先于 `/auto_aim/*`，由 `tag_aim_requires_remote` 控制是否需右键/右拨杆）。
+  **不做火控**：不预测、不算弹道、不发弹；`auto_aim_component` 的装甲板自瞄链路原样保留。
+- **统计**：`tag_impact_stats.py` 对复写纸印记做标签坐标系下的均值/方差/协方差/1σ 椭圆统计；
+  ArUco 解码被大印记破坏时回退「标签外框 + 理想图案打分」定位。详见 `rmcs_camera_preview/README.md`。
+
+> 与主题 17 原「C2 自瞄移植」结论无关：本次不改 `rmcs_auto_aim_v2` 子模块内部的任何代码。

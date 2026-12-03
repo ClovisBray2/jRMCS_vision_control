@@ -31,6 +31,9 @@ rmcs_executor:
       - rmcs::AutoAimComponent -> auto_aim_component
       - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
       - rmcs::CameraPreviewComponent -> camera_preview
+      # 视觉标签瞄准桥：订阅 tag_detect.py 发布的 /tag_detect/markers，
+      # 把标签方向发给 SimpleGimbalController（不参与火控/发弹）。
+      - rmcs::TagAimComponent -> tag_aim
 
       - rmcs_core::controller::diagnosis::Diagnosis -> diagnosis
       - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
@@ -58,13 +61,40 @@ auto_aim_capturer:
     framerate: 60.0
 
 # 把采集组件的内部相机帧转成 ROS sensor_msgs/Image，供 Foxglove 的 Image 面板显示。
+# 注意：tag_detect.py（标签识别）也从这个话题取图，标签瞄准的刷新率受 preview_fps 限制，
+# 因此这里用 30fps（原先 15fps 是为省 Foxglove 带宽）。若带宽/CPU 吃紧可调回 15，
+# 代价是标签瞄准的响应变慢；再高则上调 capturer 的 framerate（当前 60）。
 camera_preview:
   ros__parameters:
     input_topic: "/gimbal/auto_aim/camera_frame"
     output_topic: "/camera/image_raw"
-    # 预览帧率与降采样倍数（1/2/4/8），默认 15fps + 2 倍降采样（720x540）
-    preview_fps: 15.0
+    # 预览帧率与降采样倍数（1/2/4/8），30fps + 2 倍降采样（720x540）
+    preview_fps: 30.0
     scale: 2
+
+# 视觉标签瞄准参数（rmcs::TagAimComponent）。
+# 工作链路：camera -> auto_aim_capturer -> camera_preview(/camera/image_raw)
+#          -> tag_detect.py(/tag_detect/markers) -> tag_aim(/tag_aim/*)
+#          -> gimbal_controller -> 云台把枪口 +x 对准标签。
+# 只在看到标签时才接管云台；tag_detect.py 未运行或视野内无标签时自动放手。
+tag_aim:
+  ros__parameters:
+    markers_topic: "/tag_detect/markers"
+    # 只瞄准指定 id 的标签；-1 = 自动选择视野内最近的标签
+    target_id: -1
+    # 有效距离（米，按 marker_size 算出的标签中心距离）
+    min_distance: 0.2
+    max_distance: 8.0
+    # 方向 EMA 平滑系数（0~1，越大越跟手、越小越稳）与死区（度）
+    smoothing: 0.35
+    deadband_deg: 0.3
+    # 收不到标签超过该时间（秒）就放开云台，回到手动控制
+    release_timeout: 0.3
+    # 是否发布 /tag_aim/marker（Foxglove 3D 里查看标签位置）
+    publish_marker: true
+    marker_topic: "/tag_aim/marker"
+    # tag_detect.py 发布标签位姿所用的光学系 frame
+    optical_frame: "camera"
 
 # 自瞄组件参数：manual_shoot / camera_translation / fire_control.* 为无默认值的必填项，
 # 缺失会在启动时报 ParameterNotDeclaredException。参数含义见
@@ -79,7 +109,7 @@ auto_aim_component:
     enable_rune: true
     default_attack_rune: false
     # 跟踪目标兵种白名单，FULL 表示全部
-    track_ids: [FULL]
+    track_ids: [BLUE_INFANTRY, BLUE_SOLDIER, BLUE_ENGINEER, BLUE_SNIPER, BLUE_HERO, BLUE_DRONE, BLUE_RUNE]
 
     # 相机在 PitchLink 下的平移外参 [x, y, z]，单位：米（仅平移）
     camera_translation: [0.0, 0.0, 0.0]
@@ -136,6 +166,10 @@ gimbal_controller:
       - /gimbal/pitch
       - /gimbal/top_yaw
       - /gimbal/bottom_yaw
+
+    # 视觉标签瞄准：false = 看到标签就自动接管云台（装车验证用）；
+    # true = 需要按住右键/右拨杆 UP 才接管（与装甲板自瞄一致，实弹/比赛时更安全）。
+    tag_aim_requires_remote: false
 
 dual_yaw_controller:
   ros__parameters:
