@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <map>
 #include <memory>
@@ -28,13 +29,20 @@ public:
               rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true))
         , two_axis_gimbal_solver{
               *this,
+              //pitch 的机械限位角（枪管最高/最低能到多少度）
               get_parameter("upper_limit").as_double(),
               get_parameter("lower_limit").as_double(),
           } {
-        get_parameter("shift_control_clamp", shift_control_clamp_);
-        get_parameter("joystick_left_bias_y", joystick_left_bias_y_);
+        get_parameter("shift_control_clamp", shift_control_clamp_);    // 单帧最大转动量
+        get_parameter("joystick_left_bias_y", joystick_left_bias_y_);  // 摇杆零点偏移（摇杆不推时可能不是精确 0）
         get_parameter("joystick_left_bias_x", joystick_left_bias_x_);
-        get_parameter("depond_motors", depond_motors_);
+        get_parameter("depond_motors", depond_motors_);                // 依赖哪几个电机，掉线就停控
+
+        // 启动保护：等 IMU/TF 稳定后再使能云台控制，避免开机瞬间目标跳变。
+        // startup_hold_current=true 时，首次使能保持当前枪口方向，而不是转到水平。
+        startup_delay_sec_ = get_parameter_or("startup_delay_sec", 0.0);         // 开机后等几秒再开始控制
+        startup_hold_current_ = get_parameter_or("startup_hold_current", false); // 首次使能时"保持当前朝向"而不是"转到水平"
+        startup_time_ = std::chrono::steady_clock::now();
 
         for (const auto& motor_ : depond_motors_) {
             auto motor_alive_input = std::make_unique<InputInterface<bool>>();
@@ -70,6 +78,12 @@ public:
     }
 
     TwoAxisGimbalSolver::AngleError calculate_angle_error() {
+        const double elapsed =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - startup_time_)
+                .count();
+        if (elapsed < startup_delay_sec_)
+            return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetDisabled());
+
         auto switch_right = *switch_right_;
         auto switch_left = *switch_left_;
 
@@ -100,8 +114,12 @@ public:
                     OdomImu::DirectionVector(*auto_aim_control_direction_)));
         }
 
-        if (!two_axis_gimbal_solver.enabled())
+        if (!two_axis_gimbal_solver.enabled()) {
+            if (startup_hold_current_)
+                return two_axis_gimbal_solver.update(
+                    TwoAxisGimbalSolver::SetControlShift(0.0, 0.0));
             return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetToLevel());
+        }
 
         constexpr double joystick_sensitivity = 0.004;
         constexpr double mouse_sensitivity = 0.5;
@@ -136,6 +154,9 @@ private:
     double joystick_left_bias_y_ = 0.0;
     double joystick_left_bias_x_ = 0.0;
     double shift_control_clamp_ = 0.01;
+    double startup_delay_sec_ = 0.0;
+    bool startup_hold_current_ = false;
+    std::chrono::steady_clock::time_point startup_time_;
     std::vector<std::string> depond_motors_ = {};
     std::map<std::string, std::unique_ptr<InputInterface<bool>>> depond_motor_alive_inputs_ = {};
 };

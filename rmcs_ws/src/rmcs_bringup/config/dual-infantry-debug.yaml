@@ -1,10 +1,20 @@
 # =============================================================================
-# 调试用配置（无遥控器：键盘控底盘 + 虚拟遥控开摩擦轮/拨弹盘）
+# 调试用配置（无遥控器）
 #   ros2 launch rmcs_bringup rmcs.launch.py robot:=dual-infantry-debug
-#   python3 /workspaces/RMCS/tools/debug_remote_keyboard.py
 #
-# 比赛用配置: robot:=dual-infantry  (dual-infantry.yaml)
-# 注意：本文件是一次性测试台，调参请改 dual-infantry.yaml 后同步。
+# 与比赛配置 dual-infantry.yaml 只有三处不同：
+#   1. 底盘控制器换成 KeyboardChassisTeleop（/cmd_vel 键盘驱动）
+#   2. 硬件启用 DebugRemote（/debug/remote/* 虚拟遥控）
+#   3. 自瞄允许 dangerous_fallback（实验室没有裁判系统时也能识别红蓝）
+#
+# 键盘控底盘（新终端）：
+#   ros2 run teleop_twist_keyboard teleop_twist_keyboard
+#
+# 虚拟遥控（发一次 Bool 即锁存）：
+#   /debug/remote/track true    自瞄跟踪意图（等价于右拨杆 UP）
+#   /debug/remote/friction true 摩擦轮
+#   /debug/remote/attack true   开火 / 拨弹
+#   /debug/remote/stop true     急停（双拨杆 DOWN）
 # =============================================================================
 
 rmcs_executor:
@@ -20,6 +30,8 @@ rmcs_executor:
       - rmcs_core::referee::command::interaction::Ui -> referee_ui
       - rmcs_core::referee::app::ui::DualInfantry -> dual_infantry_ui
 
+      # 标定期间保留控制器：dual_yaw_solver 依赖它发布的 control_angle_error 输出。
+      # pitch 不输出力矩由下面两个 PID 的输出限幅 0 保证。
       - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
       - rmcs_core::controller::gimbal::DualYawSolver -> dual_yaw_solver
       - rmcs_core::controller::gimbal::SmcDualYawController -> dual_yaw_controller
@@ -33,11 +45,10 @@ rmcs_executor:
       - rmcs_core::controller::pid::PidController -> right_friction_velocity_pid_controller
       - rmcs_core::controller::pid::PidController -> bullet_feeder_velocity_pid_controller
 
-      # AutoAim 子模块尚未拉取，补齐后再启用
-      # - rmcs::AutoAimComponent -> auto_aim_component
-      # - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      - rmcs::AutoAimComponent -> auto_aim_component
+      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
 
-      # 调试：用 /cmd_vel 键盘驱动底盘（替代 ChassisController）
+      # 调试：键盘驱动底盘（替代 ChassisController）
       # - rmcs_core::controller::chassis::ChassisController -> chassis_controller
       - rmcs_core::controller::chassis::KeyboardChassisTeleop -> chassis_controller
       - rmcs_core::controller::chassis::JChassisPowerController -> chassis_power_controller
@@ -45,6 +56,11 @@ rmcs_executor:
       - rmcs_core::controller::diagnosis::Diagnosis -> diagnosis
       - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
 
+      # 想在 Foxglove 里看相机画面时取消注释（需先编译 rmcs_camera_preview）
+      # - rmcs::CameraPreviewComponent -> camera_preview
+
+
+# value_broadcaster 把内部信号转发成 ROS 话题，只能转发 double
 value_broadcaster:
   ros__parameters:
     publish_divider: 10
@@ -54,14 +70,13 @@ value_broadcaster:
       - /gimbal/pitch/control_velocity
       - /gimbal/pitch/control_torque
       - /gimbal/pitch/control_angle_error
+      - /gimbal/pitch/raw_angle   # 标定 pitch 零点时观察用，标定完成可删
       - /gimbal/top_yaw/control_torque
       - /gimbal/bottom_yaw/control_torque
       - /gimbal/yaw/velocity_imu
       - /debug/sliding_value
       - /chassis/power
       - /chassis/supercap/voltage
-      # value_broadcaster 只转发 double，DirectionVector 无法广播
-      #- /chassis/control_velocity
       - /chassis/control_power_limit
       # 调试观测量：轮速与发射机构
       - /chassis/left_front_wheel/velocity
@@ -79,41 +94,68 @@ value_broadcaster:
 
 auto_aim_capturer:
   ros__parameters:
-    # Hardware-triggered capture is not wired yet: the camera exposure signal must be routed to a
-    # C-board GPIO channel and `camera_sync_gpio_channel` set under `dual_infantry_hardware` below.
-    # Once that is done, flip this to true so the capturer pairs frames with the board clock.
+    # 相机曝光信号还没接到 C 板 GPIO，保持 false
     use_hardware_sync: false
-    # camera_name: ""
+    # 调曝光/增益时取消下面注释
     # exposure_us: 2000.0
     # gain: 16.9807
     # framerate: 249.1
     # invert_image: false
-    # rls_tau_sec: 10.0
-    # delay_ms: 0.0
+
+
+auto_aim_component:
+  ros__parameters:
+    manual_shoot: false
+    # 实验室没有裁判系统时用它确定红蓝；比赛配置不写这一项
+    dangerous_fallback: "red"
+    enable_rune: true
+    track_ids: [FULL]
+    camera_translation: [0., 0., 0.]
+
+    fire_control:
+      bullet_speed: 22.5
+      shoot_delay: 0.0
+      offset_yaw: 0.0
+      offset_pitch: 0.0
+      attack_window: 60.0
+      degraded_angle_speed: 12.0
+      window_redundancy: 0.8
+      window_hysteresis: 0.2
+      attack_preaim: false
+      require_stable_command: true
+      yaw_tolerance: 0.07
+      pitch_tolerance: 0.04
+      rune_idle_duration: 0.4
+      rune_shoot_duration: 0.2
 
 
 dual_infantry_hardware:
   ros__parameters:
 
-    # TODO(hardware): confirm the board serials of the real dual-infantry boards.
     board_serial_top_board: "D4-2EEA-E236-F8E4-62C8-9974-F3A5"
     board_serial_bottom_board: "D4-7C74-3B6F-7B82-B341-E573-0470"
 
     # 调试：启用 DebugRemote（虚拟遥控），由 /debug/remote/* 话题驱动
     debug_remote_enable: true
 
-    # Migrated from reATRM dual-infantry (v2); re-calibrate on the real robot.
     bottom_yaw_motor_zero_point: 6705
     top_yaw_motor_zero_point: 7850
-    pitch_motor_zero_point: 35030
+    pitch_motor_zero_point: 29524
 
     imu_bias_x: 3
     imu_bias_y: 8
     imu_bias_z: 2
 
-    # TODO(hardware): set to the C-board GPIO channel wired to the camera exposure signal, then
-    # enable `use_hardware_sync` under `auto_aim_capturer`. -1 keeps hardware sync disabled.
     camera_sync_gpio_channel: -1
+
+
+# 键盘底盘的安全限幅（比赛配置这里是 99 / 25，调试必须小）
+chassis_controller:
+  ros__parameters:
+    translational_velocity_max: 1.0
+    angular_velocity_max: 2.0
+    command_timeout: 0.5
+
 
 gimbal_controller:
   ros__parameters:
@@ -132,6 +174,7 @@ gimbal_controller:
 
     yaw_upper_limit: 1000000.0
     yaw_lower_limit: -1000000.0
+
 
 dual_yaw_controller:
   ros__parameters:
@@ -159,17 +202,12 @@ dual_yaw_controller:
     bottom_yaw_accel_ff_alpha: 0.3
     top_yaw_angle_limit: 0.9
 
+
 dual_yaw_solver:
   ros__parameters:
     top_yaw_limit: 0.7854
     spin_angle_bias: 0.0
 
-chassis_controller:
-  ros__parameters:
-    # KeyboardChassisTeleop：/cmd_vel 速度限幅 + 指令超时（秒）
-    translational_velocity_max: 0.6
-    angular_velocity_max: 2.0
-    command_timeout: 0.5
 
 omni_wheel_controller:
   ros__parameters:
@@ -182,6 +220,7 @@ omni_wheel_controller:
     spinning_bias_coefficient: -0.08
     power_limit_default: 45.0
 
+
 pitch_angle_err_pid_controller:
   ros__parameters:
     measurement: /gimbal/pitch/control_angle_error
@@ -191,6 +230,12 @@ pitch_angle_err_pid_controller:
     kd: 60.0
     integral_min: -5.0
     integral_max: 5.0
+    # 标定期间输出固定为 0：即使角度误差很大也算不出期望角速度
+    output_min: 0.0
+    output_max: 0.0
+    integral_split_min: -0.5
+    integral_split_max: 0.5
+
 
 pitch_velocity_pid_controller:
   ros__parameters:
@@ -202,6 +247,12 @@ pitch_velocity_pid_controller:
     kd: 15.0
     integral_min: -2.0
     integral_max: 2.0
+    # 标定期间力矩恒为 0：电机保持松手状态，标定后再逐步放开
+    output_min: 0.0
+    output_max: 0.0
+    integral_split_min: -2.0
+    integral_split_max: 2.0
+
 
 friction_wheel_controller:
   ros__parameters:
@@ -213,24 +264,25 @@ friction_wheel_controller:
       - 600.0
     friction_soft_start_stop_time: 1.0
 
+
 heat_controller:
   ros__parameters:
     heat_per_shot: 10000
     reserved_heat: 20000
-    # 调试：固定出弹额度，绕过裁判系统热量；-1 = 正常按热量计算
-    debug_bullet_allowance: 100
+
 
 bullet_feeder_controller:
   ros__parameters:
     bullets_per_feeder_turn: 8.0
     shot_frequency: 12.0
-    safe_shot_frequency: 12.0
+    safe_shot_frequency: 10.0
     eject_frequency: 10.0
     eject_time: 0.15
     deep_eject_frequency: 15.0
     deep_eject_time: 0.20
-    single_shot_max_stop_delay: 30.0
+    single_shot_max_stop_delay: 2.0
     bullet_allowance_default: 100
+
 
 left_friction_velocity_pid_controller:
   ros__parameters:
@@ -241,6 +293,7 @@ left_friction_velocity_pid_controller:
     ki: 0.0
     kd: 0.0
 
+
 right_friction_velocity_pid_controller:
   ros__parameters:
     measurement: /gimbal/right_friction/velocity
@@ -250,15 +303,16 @@ right_friction_velocity_pid_controller:
     ki: 0.0
     kd: 0.0
 
+
 bullet_feeder_velocity_pid_controller:
   ros__parameters:
     measurement: /gimbal/bullet_feeder/velocity
     setpoint: /gimbal/bullet_feeder/control_velocity
     control: /gimbal/bullet_feeder/control_torque
-    # 迁移 v2 时漏掉的增益，原值全 0 导致力矩恒为 0（看起来像卡弹）
     kp: 1.0
     ki: 0.0
     kd: 20.0
+
 
 diagnosis:
   ros__parameters:

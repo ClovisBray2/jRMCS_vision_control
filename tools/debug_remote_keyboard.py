@@ -4,15 +4,22 @@
 # 按键：
 #   v   开 / 关摩擦轮
 #   b   开始 / 停止出弹（是否真的出弹由 C++ 侧 /gimbal/friction_ready 决定）
+#   w   按住：pitch 向上（松开后自动停止）
+#   s   按住：pitch 向下（松开后自动停止）
+#   a   按住：yaw 向左
+#   d   按住：yaw 向右
 #   0   全部停止
 #   Ctrl-C 退出（退出前自动急停）
 #
-# 终端没有"按键松开"事件，所以这里全部用"按一下切换"，不依赖按住。
+# 终端没有"按键松开"事件：v/b/0 用"按一下切换"；w/s 用按键自动重复实现"按住"，
+# 停止按键后约 0.25 秒自动归零。
 #
 # 发布话题（由 DebugRemote 消费）：
-#   /debug/remote/friction   std_msgs/Bool  → keyboard.v
-#   /debug/remote/attack     std_msgs/Bool  → mouse.left + 左拨杆 DOWN
-#   /debug/remote/stop       std_msgs/Bool  → 双拨杆 DOWN（reset_all_controls）
+#   /debug/remote/friction        std_msgs/Bool    → keyboard.v
+#   /debug/remote/attack          std_msgs/Bool    → mouse.left + 左拨杆 DOWN
+#   /debug/remote/stop            std_msgs/Bool    → 双拨杆 DOWN（reset_all_controls）
+#   /debug/remote/joystick_pitch  std_msgs/Float64 → 虚拟左摇杆 x 轴（pitch 目标）
+#   /debug/remote/joystick_yaw    std_msgs/Float64 → 虚拟左摇杆 y 轴（yaw 目标）
 #
 # 用法（先 source install/setup.bash）：
 #   python3 tools/debug_remote_keyboard.py
@@ -25,11 +32,23 @@ import tty
 
 import rclpy
 from rclpy.node import Node
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Float64
 
-# 按住时终端会连续发同一个字符，用时间去抖，避免一次按压触发多次切换
-TOGGLE_DEBOUNCE_SEC = 0.35
+# 终端按住一个键会以约 30Hz 连续重复发送同一个字符。
+# 这里用"静默期"消抖：每收到一个字符就把可接受窗口往后推，
+# 只有停止按键（静默）之后的下一次按键才会被接受，
+# 从而保证"按一下 = 切换一次"，按住不放不会来回翻转。
+KEY_QUIET_SEC = 0.25
 STOP_HOLD_SEC = 0.30
+# pitch 摇杆值：0.1 → 约 0.4 rad/s 的目标角速度
+PITCH_AXIS_VALUE = 0.1
+PITCH_HOLD_SEC = 0.30
+YAW_AXIS_VALUE = 0.1
+YAW_HOLD_SEC = 0.30
+
+# 状态变化时连发几次，避免 best_effort 订阅在握手瞬间丢掉单帧
+BURST_COUNT = 3
+BURST_GAP_SEC = 0.05
 
 
 class KeyRemote(Node):
@@ -38,52 +57,98 @@ class KeyRemote(Node):
         self.friction_pub = self.create_publisher(Bool, '/debug/remote/friction', 1)
         self.attack_pub = self.create_publisher(Bool, '/debug/remote/attack', 1)
         self.stop_pub = self.create_publisher(Bool, '/debug/remote/stop', 1)
+        self.pitch_pub = self.create_publisher(Float64, '/debug/remote/joystick_pitch', 1)
+        self.yaw_pub = self.create_publisher(Float64, '/debug/remote/joystick_yaw', 1)
 
         self.friction = False
         self.attack = False
-        self.last_toggle_time = 0.0
+        self.accept_after = 0.0
         self.stop_until = 0.0
+        self.pitch_axis = 0.0
+        self.pitch_until = 0.0
+        self.yaw_axis = 0.0
+        self.yaw_until = 0.0
 
-        self.create_timer(0.05, self.publish)
+        # 周期性重发当前状态，作为心跳（50 Hz，目标值更新更细）
+        self.create_timer(0.02, self.publish)
 
     def publish(self):
-        stopped = time.monotonic() < self.stop_until
+        now = time.monotonic()
+        if now >= self.pitch_until:
+            self.pitch_axis = 0.0
+        if now >= self.yaw_until:
+            self.yaw_axis = 0.0
+        stopped = now < self.stop_until
         self.stop_pub.publish(Bool(data=stopped))
         self.friction_pub.publish(Bool(data=self.friction and not stopped))
         self.attack_pub.publish(Bool(data=self.attack and not stopped))
+        self.pitch_pub.publish(Float64(data=0.0 if stopped else self.pitch_axis))
+        self.yaw_pub.publish(Float64(data=0.0 if stopped else self.yaw_axis))
 
-    def debounced(self, now):
-        if now - self.last_toggle_time < TOGGLE_DEBOUNCE_SEC:
+    def burst(self):
+        for _ in range(BURST_COUNT):
+            self.publish()
+            time.sleep(BURST_GAP_SEC)
+
+    def key_accepted(self, now):
+        if now < self.accept_after:
+            # 按住不放产生的重复字符：忽略，但继续延后窗口
+            self.accept_after = now + KEY_QUIET_SEC
             return False
-        self.last_toggle_time = now
+        self.accept_after = now + KEY_QUIET_SEC
         return True
 
     def toggle_friction(self, now):
-        if not self.debounced(now):
+        if not self.key_accepted(now):
             return
         if self.friction:
             self.friction = False
             self.attack = False
             self.stop_until = now + STOP_HOLD_SEC
-            print('摩擦轮：关')
+            print('摩擦轮：关（并停止出弹）')
         else:
             self.friction = True
             print('摩擦轮：开')
+        self.burst()
 
     def toggle_attack(self, now):
-        if not self.debounced(now):
+        if not self.key_accepted(now):
             return
         # 摩擦轮是否就绪由 C++ 侧的 /gimbal/friction_ready 判定（未就绪时 allowance 自动为 0）。
-        # 这里不再用脚本自己维护的 self.friction 判断：两边各自翻转，一旦相位错开就永远对不上，
+        # 这里不用脚本自己维护的 self.friction 判断：两边各自翻转，一旦相位错开就永远对不上，
         # 会导致“摩擦轮明明在转，但按 b 被脚本拦下”。
         self.attack = not self.attack
         print('出弹：' + ('开' if self.attack else '关'))
+        self.burst()
 
-    def stop_all(self):
+    def stop_all(self, now):
+        if not self.key_accepted(now):
+            return
         self.friction = False
         self.attack = False
-        self.stop_until = time.monotonic() + STOP_HOLD_SEC
+        self.stop_until = now + STOP_HOLD_SEC
+        self.pitch_axis = 0.0
+        self.pitch_until = 0.0
+        self.yaw_axis = 0.0
+        self.yaw_until = 0.0
         print('全部停止')
+        self.burst()
+
+    def pitch_up(self, now):
+        self.pitch_axis = PITCH_AXIS_VALUE
+        self.pitch_until = now + PITCH_HOLD_SEC
+
+    def pitch_down(self, now):
+        self.pitch_axis = -PITCH_AXIS_VALUE
+        self.pitch_until = now + PITCH_HOLD_SEC
+
+    def yaw_left(self, now):
+        self.yaw_axis = YAW_AXIS_VALUE
+        self.yaw_until = now + YAW_HOLD_SEC
+
+    def yaw_right(self, now):
+        self.yaw_axis = -YAW_AXIS_VALUE
+        self.yaw_until = now + YAW_HOLD_SEC
 
 
 def main():
@@ -92,26 +157,39 @@ def main():
     fd = sys.stdin.fileno()
     old_attr = termios.tcgetattr(fd)
     tty.setcbreak(fd)
-    print('v = 开/关摩擦轮    b = 开始/停止出弹    0 = 全部停止    Ctrl-C = 退出')
+    print('v = 开/关摩擦轮    b = 开始/停止出弹    w/s = pitch    a/d = yaw    0 = 全部停止    Ctrl-C = 退出')
+    print('（v/b/0 按一下切换一次；w/s/a/d 按住才动，松开自动停止）')
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.0)
-            if select.select([sys.stdin], [], [], 0.05)[0]:
+            if select.select([sys.stdin], [], [], 0.02)[0]:
                 key = sys.stdin.read(1)
                 now = time.monotonic()
                 if key == 'v':
                     node.toggle_friction(now)
                 elif key == 'b':
                     node.toggle_attack(now)
+                elif key == 'w':
+                    node.pitch_up(now)
+                elif key == 's':
+                    node.pitch_down(now)
+                elif key == 'a':
+                    node.yaw_left(now)
+                elif key == 'd':
+                    node.yaw_right(now)
                 elif key == '0':
-                    node.stop_all()
+                    node.stop_all(now)
     except KeyboardInterrupt:
         pass
     finally:
         node.friction = False
         node.attack = False
+        node.pitch_axis = 0.0
+        node.yaw_axis = 0.0
         for _ in range(20):
             node.stop_pub.publish(Bool(data=True))
+            node.pitch_pub.publish(Float64(data=0.0))
+            node.yaw_pub.publish(Float64(data=0.0))
             rclpy.spin_once(node, timeout_sec=0.01)
         termios.tcsetattr(fd, termios.TCSADRAIN, old_attr)
         node.destroy_node()

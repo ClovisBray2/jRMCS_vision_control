@@ -24,6 +24,7 @@
 #include <rmcs_msgs/serial_interface.hpp>
 #include <rmcs_utility/ring_buffer.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/int32.hpp>
 
 #include "filter/low_pass_filter.hpp"
@@ -83,6 +84,21 @@ public:
                 "/debug/remote/stop", rclcpp::QoS{1}.best_effort(),
                 [this](std_msgs::msg::Bool::SharedPtr msg) {
                     debug_remote_->set_stop(msg->data);
+                });
+            debug_track_subscription_ = create_subscription<std_msgs::msg::Bool>(
+                "/debug/remote/track", rclcpp::QoS{1}.best_effort(),
+                [this](std_msgs::msg::Bool::SharedPtr msg) {
+                    debug_remote_->set_track(msg->data);
+                });
+            debug_joystick_pitch_subscription_ = create_subscription<std_msgs::msg::Float64>(
+                "/debug/remote/joystick_pitch", rclcpp::QoS{1}.best_effort(),
+                [this](std_msgs::msg::Float64::SharedPtr msg) {
+                    debug_remote_->set_joystick_pitch(msg->data);
+                });
+            debug_joystick_yaw_subscription_ = create_subscription<std_msgs::msg::Float64>(
+                "/debug/remote/joystick_yaw", rclcpp::QoS{1}.best_effort(),
+                [this](std_msgs::msg::Float64::SharedPtr msg) {
+                    debug_remote_->set_joystick_yaw(msg->data);
                 });
         }
 
@@ -275,8 +291,6 @@ private:
                     Spec::kCans.kCan1, {.can_id = 0x1FF, .can_data = top_yaw_packet.as_bytes()})
                 .can_transmit(
                     Spec::kCans.kCan1, {.can_id = 0x200, .can_data = friction_packet.as_bytes()})
-                // TODO(hardware-migration): v2 drove the pitch motor on CAN2 (tx id 0x3 / rx id
-                // 0x213). Verify the physical bus wiring on the real robot.
                 .can_transmit(
                     Spec::kCans.kCan2, {.can_id = 0x3, .can_data = pitch_packet.as_bytes()});
         }
@@ -298,7 +312,6 @@ private:
                     gimbal_bullet_feeder_.store_status(data.can_data);
                 }
             } else if (can == Spec::kCans.kCan2) {
-                // TODO(hardware-migration): v2 received the DM pitch feedback on CAN2 (0x213).
                 if (can_id == 0x213) {
                     gimbal_pitch_motor_.store_status(data.can_data);
                 }
@@ -537,6 +550,9 @@ private:
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr debug_friction_subscription_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr debug_attack_subscription_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr debug_stop_subscription_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr debug_track_subscription_;
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr debug_joystick_pitch_subscription_;
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr debug_joystick_yaw_subscription_;
 
     std::unique_ptr<TopBoard> top_board_;
     std::unique_ptr<BottomBoard> bottom_board_;

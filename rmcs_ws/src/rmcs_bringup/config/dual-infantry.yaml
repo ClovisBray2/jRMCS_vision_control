@@ -29,9 +29,8 @@ rmcs_executor:
       - rmcs_core::controller::pid::PidController -> right_friction_velocity_pid_controller
       - rmcs_core::controller::pid::PidController -> bullet_feeder_velocity_pid_controller
 
-      # AutoAim 子模块尚未拉取，补齐后再启用
-      # - rmcs::AutoAimComponent -> auto_aim_component
-      # - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      - rmcs::AutoAimComponent -> auto_aim_component
+      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
 
       - rmcs_core::controller::chassis::ChassisController -> chassis_controller
       - rmcs_core::controller::chassis::JChassisPowerController -> chassis_power_controller
@@ -64,15 +63,36 @@ auto_aim_capturer:
     # Hardware-triggered capture is not wired yet: the camera exposure signal must be routed to a
     # C-board GPIO channel and `camera_sync_gpio_channel` set under `dual_infantry_hardware` below.
     # Once that is done, flip this to true so the capturer pairs frames with the board clock.
-    use_hardware_sync: false
+    use_hardware_sync: false            # GPIO 没接线就保持 false
     # camera_name: ""
-    # exposure_us: 2000.0
-    # gain: 16.9807
-    # framerate: 249.1
-    # invert_image: false
+    exposure_us: 2000.0                 # 先默认，赛场偏暗就加大（如 3000），偏亮减小
+    gain: 16.9807                       # 优先加曝光，增益能不加就不加（噪声大）
+    framerate: 249.1                    # 先保持；降帧率可以换更长曝光
+    invert_image: false
     # rls_tau_sec: 10.0
     # delay_ms: 0.0
 
+auto_aim_component:
+  ros__parameters:
+    manual_shoot: false          # 开火交给遥控/自瞄逻辑
+    enable_rune: true            # 允许打符
+    track_ids: [FULL]            # 全兵种跟踪；也可换成具体兵种列表
+    camera_translation: [0., 0., 0.]   # 待标定，见第三步
+    fire_control:
+      bullet_speed: 22.5         # 待标定，见第三步
+      shoot_delay: 0.0
+      offset_yaw: 0.0
+      offset_pitch: 0.0
+      attack_window: 60.0
+      degraded_angle_speed: 12.0
+      window_redundancy: 0.8
+      window_hysteresis: 0.2
+      attack_preaim: false
+      require_stable_command: true
+      yaw_tolerance: 0.07
+      pitch_tolerance: 0.04
+      rune_idle_duration: 0.4
+      rune_shoot_duration: 0.2
 
 dual_infantry_hardware:
   ros__parameters:
@@ -84,7 +104,7 @@ dual_infantry_hardware:
     # Migrated from reATRM dual-infantry (v2); re-calibrate on the real robot.
     bottom_yaw_motor_zero_point: 6705
     top_yaw_motor_zero_point: 7850
-    pitch_motor_zero_point: 35030
+    pitch_motor_zero_point: 29524
 
     imu_bias_x: 3
     imu_bias_y: 8
