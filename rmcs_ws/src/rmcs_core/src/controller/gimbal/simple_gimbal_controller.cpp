@@ -40,6 +40,7 @@ public:
 
         // 启动保护：等 IMU/TF 稳定后再使能云台控制，避免开机瞬间目标跳变。
         // startup_hold_current=true 时，首次使能保持当前枪口方向，而不是转到水平。
+        
         startup_delay_sec_ = get_parameter_or("startup_delay_sec", 0.0);         // 开机后等几秒再开始控制
         startup_hold_current_ = get_parameter_or("startup_hold_current", false); // 首次使能时"保持当前朝向"而不是"转到水平"
         startup_time_ = std::chrono::steady_clock::now();
