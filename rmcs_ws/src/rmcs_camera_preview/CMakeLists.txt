@@ -52,6 +52,8 @@ install(
     lib/
 )
 
+install(PROGRAMS scripts/tag_detect.py DESTINATION lib/${PROJECT_NAME})
+
 ## plugins for rmcs_executor
 pluginlib_export_plugin_description_file(
     rmcs_executor plugins.xml

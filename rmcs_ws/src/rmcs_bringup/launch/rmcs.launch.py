@@ -33,17 +33,31 @@ class MyLaunchDescriptionEntity(LaunchDescriptionEntity):
             )
         )
 
+        config_dir = os.path.join(FindPackageShare("rmcs_bringup").perform(context), "config")
+        config = os.path.join(config_dir, robot_name + ".yaml")
+        executor_parameters = [config]
+        if robot_name in ("tag-distance-test", "tag-distance-bench", "mini_infantry1-tag-test"):
+            detector_parameters = [config]
+            if robot_name != "tag-distance-test":
+                detector_parameters.insert(0, os.path.join(config_dir, "tag-distance-test.yaml"))
+            executor_parameters = [os.path.join(config_dir, "tag-test.yaml")]
+            if robot_name == "mini_infantry1-tag-test":
+                executor_parameters.append(os.path.join(config_dir, "mini_infantry1.yaml"))
+            executor_parameters.extend(detector_parameters)
+            entities.append(
+                Node(
+                    package="rmcs_camera_preview",
+                    executable="tag_detect.py",
+                    parameters=detector_parameters,
+                    output="screen",
+                )
+            )
+
         entities.append(
             Node(
                 package="rmcs_executor",
                 executable="rmcs_executor",
-                parameters=[
-                    os.path.join(
-                        FindPackageShare("rmcs_bringup").perform(context),
-                        "config",
-                        robot_name + ".yaml",
-                    ),
-                ],
+                parameters=executor_parameters,
                 respawn=True,
                 respawn_delay=1.0,
                 output="log",  # stdout and stderr are logged to launch log file and stderr to the screen.

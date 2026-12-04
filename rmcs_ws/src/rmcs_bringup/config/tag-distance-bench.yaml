@@ -1,0 +1,27 @@
+rmcs_executor:
+  ros__parameters:
+    components:
+      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      - rmcs::CameraPreviewComponent -> camera_preview
+      - rmcs_core::hardware::M2006Bench -> m2006_bench
+
+tag_detect:
+  ros__parameters:
+    distance_status_topic: "/tag_distance_bench/in_range"
+
+m2006_bench:
+  ros__parameters:
+    distance_status_topic: "/tag_distance_bench/in_range"
+    m2006:
+      # 空载台架使用的 C 板序列号。C610 单独接这块板的 CAN1。
+      board_serial: "D4-64F9-ABFB-B780-6C7E-FF47-6E93"
+      can_id: 5
+      target_speed_rpm: 100.0  # 减速箱输出轴目标转速。
+      reversed: false  # 改为 true 反转。
+      torque_limit_nm: 1.2
+      speed_pid:
+        kp: 0.05
+        ki: 0.0002
+        kd: 0.0
+        integral_min: -1000.0
+        integral_max: 1000.0

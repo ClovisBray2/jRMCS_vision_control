@@ -81,7 +81,7 @@ mini_infantry1_hardware:
         rotate_chassis: true  # 底盘主动转身对齐云台，第二块 C 板的 IMU 提供车身转速补偿。
         # 云台对齐底盘正前方时，填写日志 yaw encoder raw 的值（0~8191）。
         # -1 表示零点待标定，此时底盘保持锁角。修改后重启。
-        zero_encoder_count: 7561
+        zero_encoder_count: 8164
         # 俯视云台左转时若编码器计数随角度增加填 1，减少填 -1（忽略跨零点的回绕）。
         direction: 1
         rotation_deadband_deg: 2.0  # 编码器测得的实际夹角进入此范围时停止主动对齐（度）。
@@ -90,7 +90,7 @@ mini_infantry1_hardware:
         max_rotation_speed_ratio: 0.9  # 原地转身时轮速最多使用输出轴转速上限的比例。
         # 输入 GM6020 编码器测得的云台与车身夹角（rad），输出转身轮速比例。
         rotation_pid:
-          kp: 1.5
+          kp: 1.6
           ki: 0.0
           kd: 0.0
           integral_min: -1500.0

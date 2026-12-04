@@ -9,6 +9,7 @@
 #include <eigen3/Eigen/Geometry>
 #include <fast_tf/rcl.hpp>
 #include <librmcs/board/c_board.hpp>
+#include <mutex>
 #include <rclcpp/logger.hpp>
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
@@ -26,7 +27,7 @@
 #include "hardware/device/board_clock_lifter.hpp"
 #include "hardware/device/can_packet.hpp"
 #include "hardware/device/dji_motor.hpp"
-#include "hardware/dr16_board_callback.hpp"
+#include "hardware/device/dr16.hpp"
 #include "hardware/device/j_supercap.hpp"
 
 namespace rmcs_core::hardware {
@@ -92,7 +93,7 @@ private:
     };
     std::shared_ptr<MiniInfantryCommand> command_component_;
 
-    class TopBoard final : public Dr16BoardCallback {
+    class TopBoard final : public librmcs::board::CBoard::Callback {
     public:
         friend class MiniInfantry;
         explicit TopBoard(
@@ -142,7 +143,10 @@ private:
             }
             fast_tf::rcl::broadcast_all(*tf_);
 
-            read_handset();
+            {
+                const std::lock_guard lock{remote_mutex_};
+                dr16_.update_status();
+            }
 
             if (snapshot) {
                 *gimbal_yaw_velocity_imu_ = imu_gz_velocity_filter_.update(snapshot->gyro_body.z());
@@ -193,6 +197,13 @@ private:
             }
         }
 
+        void uart_receive_callback(const Spec::Uart& uart, const View::Uart& data) override {
+            if (uart == Spec::kUarts.kDbus) {
+                const std::lock_guard lock{remote_mutex_};
+                dr16_.store_status(data.uart_data.data(), data.uart_data.size());
+            }
+        }
+
         void accelerometer_receive_callback(const View::ImuAccelerometer& data) override {
             const auto timestamp = board_clock_lifter_.advance_timebase(data.timestamp_quarter_us);
             imu_.push_accelerometer_sample(data.x, data.y, data.z, timestamp);
@@ -210,6 +221,8 @@ private:
 
         device::Bmi088Ekf imu_{device::Bmi088Ekf::Config{}};
         device::BoardClockLifter board_clock_lifter_;
+        std::mutex remote_mutex_;
+        device::Dr16 dr16_;
 
         int16_t imu_bias_x = 0, imu_bias_y = 0, imu_bias_z = 0;
 

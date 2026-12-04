@@ -20,6 +20,9 @@
     compressed_topic  压缩图话题，默认 /tag_detect/annotated/compressed
     compressed_fps    压缩图发送帧率（Foxglove Image 面板用，默认 15）
     jpeg_quality      压缩图 JPEG 质量，默认 75
+    show_distance_window  在预览图中显示距离判定，默认 false
+    distance_min_m / distance_max_m  距离区间，默认 4.8–5.2 米，含两端
+    distance_status_topic  每帧发布距离判定的话题，默认留空
 
 生成标签图片（打印用）：
     python3 -c "import cv2; d=cv2.aruco.Dictionary_get(cv2.aruco.DICT_4X4_50); \
@@ -32,10 +35,13 @@ import cv2
 import numpy as np
 
 import rclpy
+from rclpy.duration import Duration
+from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 from sensor_msgs.msg import CompressedImage, Image
+from std_msgs.msg import Bool
 from visualization_msgs.msg import Marker, MarkerArray
 from geometry_msgs.msg import TransformStamped
 from tf2_ros import TransformBroadcaster
@@ -171,6 +177,11 @@ class TagDetect(Node):
         self.declare_parameter("compressed_topic", "")
         self.declare_parameter("compressed_fps", 10.0)
         self.declare_parameter("jpeg_quality", 75)
+        self.show_distance_window = self.declare_parameter("show_distance_window", False).value
+        self.distance_min_m = self.declare_parameter("distance_min_m", 4.8).value
+        self.distance_max_m = self.declare_parameter("distance_max_m", 5.2).value
+        if not 0.0 <= self.distance_min_m <= self.distance_max_m < math.inf:
+            raise ValueError("distance_min_m 和 distance_max_m 必须为有限、非负且顺序正确的距离")
 
         self.image_topic = self.get_parameter("image_topic").value
         self.marker_size = float(self.get_parameter("marker_size").value)
@@ -203,6 +214,13 @@ class TagDetect(Node):
         self.compressed_fps = max(float(self.get_parameter("compressed_fps").value), 1.0)
         self.jpeg_quality = int(min(max(int(self.get_parameter("jpeg_quality").value), 1), 100))
         best_effort = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        status_topic = self.declare_parameter("distance_status_topic", "").value
+        self.distance_status_pub = None
+        if status_topic:
+            status_qos = QoSProfile(
+                depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, lifespan=Duration(seconds=0.25)
+            )
+            self.distance_status_pub = self.create_publisher(Bool, status_topic, status_qos)
         self.annotated_compressed_pub = self.create_publisher(
             CompressedImage, self.compressed_topic, best_effort
         )
@@ -272,6 +290,7 @@ class TagDetect(Node):
         out = img
         marker_array = MarkerArray()
         stamp = msg.header.stamp
+        distances = []
 
         # 广播 camera_link -> camera（机体系 x-forward 到光学系 z-forward 的旋转），
         # 让 3D 面板能挂到 TF 上：R = [[0,0,1],[-1,0,0],[0,-1,0]]
@@ -302,6 +321,7 @@ class TagDetect(Node):
                 # 在标签框上方画 id + 距离，直接显示在 ffplay / Foxglove 画面里
                 tag_id = int(ids[i][0])
                 dist = float(np.linalg.norm(np.array(tvecs[i]).reshape(3)))
+                distances.append(dist)
                 tl = corners[i][0][0]
                 text = f"id={tag_id} {self.marker_size * 100:.1f}cm {dist:.2f}m"
                 cv2.putText(out, text, (int(tl[0]), int(tl[1]) - 12),
@@ -331,7 +351,6 @@ class TagDetect(Node):
                 marker_array.markers.append(marker)
 
                 # 标签上方显示 id + 距离的文本标记（Foxglove 3D 里直接可见）
-                dist = float(np.linalg.norm(np.array(tvecs[i]).reshape(3)))
                 text = Marker()
                 text.header.frame_id = self.frame_id
                 text.header.stamp = stamp
@@ -353,9 +372,6 @@ class TagDetect(Node):
 
             ids_now = [int(i) for i in ids.flatten()]
             if ids_now != self.last_ids:
-                distances = [
-                    float(np.linalg.norm(np.array(tvecs[i]).reshape(3))) for i in range(len(ids))
-                ]
                 self.get_logger().info(
                     "识别到标签: "
                     + ", ".join(f"id={i} d={d:.2f}m" for i, d in zip(ids_now, distances))
@@ -366,9 +382,31 @@ class TagDetect(Node):
                 self.get_logger().info("视野内没有标签")
                 self.last_ids = None
 
+        if self.show_distance_window or self.distance_status_pub is not None:
+            in_range = any(
+                self.distance_min_m <= distance <= self.distance_max_m for distance in distances
+            )
+            if self.distance_status_pub is not None:
+                self.distance_status_pub.publish(Bool(data=in_range))
+            if self.show_distance_window:
+                self.draw_distance_window(out, bool(distances), in_range)
         self.annotated_pub.publish(self.to_image_msg(out, stamp, "bgr8"))
         self.markers_pub.publish(marker_array)
         self.publish_compressed(out, stamp)
+
+    def draw_distance_window(self, mat, has_tag, in_range):
+        if not has_tag:
+            status, color = "NO TAG", (230, 230, 230)
+        elif in_range:
+            status, color = "IN RANGE", (80, 235, 100)
+        else:
+            status, color = "OUT OF RANGE", (70, 170, 255)
+
+        label = f"{self.distance_min_m:g}-{self.distance_max_m:g} m: {status}"
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        (width, height), baseline = cv2.getTextSize(label, font, 0.6, 1)
+        cv2.rectangle(mat, (8, 8), (width + 24, height + baseline + 24), (20, 20, 20), cv2.FILLED)
+        cv2.putText(mat, label, (16, height + 16), font, 0.6, color, 1, cv2.LINE_AA)
 
     def publish_compressed(self, mat, stamp):
         """节流发送 JPEG 压缩图，供 Foxglove 的 Image 面板低带宽查看。"""
@@ -407,10 +445,11 @@ def main():
     node = TagDetect()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (ExternalShutdownException, KeyboardInterrupt):
         pass
-    node.destroy_node()
-    rclpy.shutdown()
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,17 @@
+# 相机采集参数继承自 tag-test.yaml。
+camera_preview:
+  ros__parameters:
+    output_topic: "/tag_distance_test/image_raw"
+
+tag_detect:
+  ros__parameters:
+    image_topic: "/tag_distance_test/image_raw"
+    annotated_topic: "/tag_distance_test/annotated"
+    markers_topic: "/tag_distance_test/markers"
+    frame_id: "tag_distance_test_camera"
+    marker_size: 0.12  # 标签黑色外框的实测边长，单位为米。
+    max_rate: 30.0
+    compressed_fps: 15.0
+    show_distance_window: true
+    distance_min_m: 0.8
+    distance_max_m: 1.2

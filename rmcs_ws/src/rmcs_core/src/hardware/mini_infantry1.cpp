@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numbers>
 #include <optional>
 #include <span>
@@ -22,15 +23,14 @@
 #include <rclcpp/node_options.hpp>
 #include <rmcs_executor/component.hpp>
 
-#include "controller/chassis/manual_translation.hpp"
-#include "controller/gimbal/joystick_axes.hpp"
 #include "controller/pid/pid_calculator.hpp"
 #include "filter/low_pass_filter.hpp"
 #include "hardware/device/bmi088_ekf.hpp"
 #include "hardware/device/board_clock_lifter.hpp"
 #include "hardware/device/can_packet.hpp"
 #include "hardware/device/dji_motor.hpp"
-#include "hardware/dr16_board_callback.hpp"
+#include "hardware/device/dr16.hpp"
+#include "hardware/tag_distance_gate.hpp"
 
 namespace rmcs_core::hardware {
 
@@ -49,15 +49,32 @@ struct ManualCommands {
     std::optional<double> pitch, yaw;
     bool run_m2006 = false;
     std::optional<Eigen::Vector2d> chassis_motion;
+    rmcs_msgs::Switch s2 = rmcs_msgs::Switch::UNKNOWN;
+    rmcs_msgs::Switch s1 = rmcs_msgs::Switch::UNKNOWN;
 };
 
-ManualCommands manual_commands(const Dr16BoardCallback::Handset& handset) {
-    if (!rmcs_msgs::remote_control_enabled(handset.switch_left, handset.switch_right))
-        return {};
+const char* switch_name(rmcs_msgs::Switch position) {
+    switch (position) {
+    case rmcs_msgs::Switch::UP: return "UP";
+    case rmcs_msgs::Switch::MIDDLE: return "MIDDLE";
+    case rmcs_msgs::Switch::DOWN: return "DOWN";
+    default: return "UNKNOWN";
+    }
+}
 
-    const auto axes = controller::gimbal::joystick_axes(handset.joystick_left);
-    return {axes.pitch, axes.yaw, handset.switch_left == rmcs_msgs::Switch::DOWN,
-            handset.joystick_right};
+ManualCommands manual_commands(const device::Dr16& remote) {
+    ManualCommands commands;
+    commands.s2 = remote.switch_left();
+    commands.s1 = remote.switch_right();
+    if (!rmcs_msgs::remote_control_enabled(commands.s2, commands.s1))
+        return commands;
+
+    const auto left = remote.joystick_left();
+    commands.pitch = -left.x();
+    commands.yaw = left.y();
+    commands.run_m2006 = commands.s2 == rmcs_msgs::Switch::DOWN;
+    commands.chassis_motion = remote.joystick_right();
+    return commands;
 }
 
 } // namespace
@@ -103,6 +120,9 @@ public:
                 *this, *command_, "/m2006", "m2006.", config,
                 read_number_parameter(*this, "m2006.target_speed_rpm", 50.0));
             motor_m2006_->set_torque_limit(*this, "m2006.torque_limit_nm", 0.3);
+            const auto distance_topic = get_parameter_or("m2006.distance_status_topic", std::string{});
+            if (!distance_topic.empty())
+                m2006_distance_gate_.emplace(*this, distance_topic);
         }
 
         if (board_mode_ != BoardMode::kBoard1 && get_parameter_or("chassis.enabled", false)) {
@@ -127,7 +147,7 @@ public:
     }
 
     void update() override {
-        const auto input = manual_commands((board_2_ ? board_2_ : board_1_)->read_handset());
+        const auto input = (board_2_ ? board_2_ : board_1_)->read_commands();
         const auto& yaw_motor = motor_2_.motor();
         std::optional<double> body_yaw_rate;
         if (chassis_rotation_enabled()) {
@@ -171,12 +191,21 @@ public:
             }
         }
         if (motor_m2006_) {
-            motor_m2006_->update(input.run_m2006 ? std::optional{1.0} : std::nullopt);
+            const bool distance_ok = !m2006_distance_gate_ || m2006_distance_gate_->in_range();
+            motor_m2006_->update(
+                input.run_m2006 && distance_ok ? std::optional{1.0} : std::nullopt);
             const auto& motor = motor_m2006_->motor();
+            const char* vision = m2006_distance_gate_ ? (distance_ok ? "IN_RANGE" : "NOT_READY")
+                                                    : "MANUAL";
+            constexpr double kRadPerSecToRpm = 60.0 / (2.0 * std::numbers::pi);
             RCLCPP_INFO_THROTTLE(
-                get_logger(), *get_clock(), 2000, "M2006 ID %u CAN1 feedback 0x%03X: %s",
+                get_logger(), *get_clock(), 1000,
+                "M2006 ID %u CAN1 feedback 0x%03X: %s | S2=%s S1=%s vision=%s "
+                "command=%+.3f Nm measured=%+.3f Nm speed=%+.1f rpm",
                 static_cast<unsigned>(motor.id()), static_cast<unsigned>(motor.recv_id()),
-                motor.alive() ? "received" : "no recent feedback");
+                motor.alive() ? "received" : "no recent feedback", switch_name(input.s2),
+                switch_name(input.s1), vision, motor.control_torque(), motor.torque(),
+                motor.velocity() * kRadPerSecToRpm);
         }
         if (chassis_)
             chassis_->update(input.chassis_motion, relative_yaw, body_yaw_rate);
@@ -519,7 +548,7 @@ private:
         WheelSpeedRatios
             wheel_speed_ratios(const Eigen::Vector2d& motion, double yaw, double rotation) const {
             const Eigen::Vector2d body_velocity =
-                controller::chassis::manual_translation_in_chassis(motion, yaw);
+                Eigen::Rotation2Dd{yaw} * (motion / std::max(1.0, motion.norm()));
             const auto& longitudinal = motion_directions_[std::to_underlying(
                 body_velocity.x() >= 0.0 ? Direction::kForward : Direction::kBackward)];
             const auto& lateral = motion_directions_[std::to_underlying(
@@ -599,7 +628,7 @@ private:
         std::array<std::optional<MotorControl>, 4> wheels_;
     };
 
-    class CanBoard final : public Dr16BoardCallback {
+    class CanBoard final : public librmcs::board::CBoard::Callback {
     public:
         CanBoard(
             std::string_view serial, device::DjiMotor& motor,
@@ -610,6 +639,12 @@ private:
             , chassis_{chassis}
             , imu_{track_chassis_yaw ? std::make_unique<device::Bmi088Ekf>() : nullptr}
             , board_{*this, serial} {}
+
+        ManualCommands read_commands() {
+            const std::lock_guard lock{remote_mutex_};
+            remote_.update_status();
+            return manual_commands(remote_);
+        }
 
         std::optional<double> yaw_rate() {
             if (!imu_)
@@ -662,6 +697,13 @@ private:
         static constexpr auto kImuTimeout = std::chrono::milliseconds{50};
         static constexpr double kYawRateCutoffHz = 60.0;
 
+        void uart_receive_callback(const Spec::Uart& uart, const View::Uart& data) override {
+            if (uart == Spec::kUarts.kDbus) {
+                const std::lock_guard lock{remote_mutex_};
+                remote_.store_status(data.uart_data.data(), data.uart_data.size());
+            }
+        }
+
         void accelerometer_receive_callback(const View::ImuAccelerometer& data) override {
             if (!imu_)
                 return;
@@ -697,6 +739,8 @@ private:
         std::optional<std::chrono::steady_clock::time_point> last_imu_update_;
         filter::LowPassFilter<> yaw_rate_filter_{kYawRateCutoffHz, 1000.0};
         double yaw_rate_ = 0.0;
+        std::mutex remote_mutex_;
+        device::Dr16 remote_;
         librmcs::board::CBoard board_;
     };
 
@@ -713,6 +757,7 @@ private:
     MotorControl motor_1_;
     MotorControl motor_2_;
     std::optional<MotorControl> motor_m2006_;
+    std::optional<TagDistanceGate> m2006_distance_gate_;
     std::optional<Chassis> chassis_;
     std::unique_ptr<CanBoard> board_1_;
     std::unique_ptr<CanBoard> board_2_;

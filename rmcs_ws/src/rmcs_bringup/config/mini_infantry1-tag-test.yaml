@@ -1,0 +1,17 @@
+# 继承 mini_infantry1.yaml 的遥控、板卡和电机参数。
+rmcs_executor:
+  ros__parameters:
+    components:
+      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      - rmcs::CameraPreviewComponent -> camera_preview
+      - rmcs_core::hardware::MiniInfantry1 -> mini_infantry1_hardware
+
+tag_detect:
+  ros__parameters:
+    distance_status_topic: "/mini_infantry1_tag_test/in_range"
+
+mini_infantry1_hardware:
+  ros__parameters:
+    m2006:
+      # 左上拨杆 S2 下档且遥控有效时，允许标签距离控制空载 M2006。
+      distance_status_topic: "/mini_infantry1_tag_test/in_range"
