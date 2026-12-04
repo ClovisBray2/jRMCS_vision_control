@@ -26,7 +26,7 @@
 #include "hardware/device/board_clock_lifter.hpp"
 #include "hardware/device/can_packet.hpp"
 #include "hardware/device/dji_motor.hpp"
-#include "hardware/device/dr16.hpp"
+#include "hardware/dr16_board_callback.hpp"
 #include "hardware/device/j_supercap.hpp"
 
 namespace rmcs_core::hardware {
@@ -92,14 +92,13 @@ private:
     };
     std::shared_ptr<MiniInfantryCommand> command_component_;
 
-    class TopBoard final : public librmcs::board::CBoard::Callback {
+    class TopBoard final : public Dr16BoardCallback {
     public:
         friend class MiniInfantry;
         explicit TopBoard(
             MiniInfantry& mini_infantry, MiniInfantryCommand& mini_infantry_command,
             std::string_view board_serial = {})
             : tf_(mini_infantry.tf_)
-            , dr16_{}
             , imu_bias_x(static_cast<int16_t>(mini_infantry.get_parameter("imu_bias_x").as_int()))
             , imu_bias_y(static_cast<int16_t>(mini_infantry.get_parameter("imu_bias_y").as_int()))
             , imu_bias_z(static_cast<int16_t>(mini_infantry.get_parameter("imu_bias_z").as_int()))
@@ -143,7 +142,7 @@ private:
             }
             fast_tf::rcl::broadcast_all(*tf_);
 
-            dr16_.update_status();
+            read_handset();
 
             if (snapshot) {
                 *gimbal_yaw_velocity_imu_ = imu_gz_velocity_filter_.update(snapshot->gyro_body.z());
@@ -194,12 +193,6 @@ private:
             }
         }
 
-        void uart_receive_callback(const Spec::Uart& uart, const View::Uart& data) override {
-            if (uart == Spec::kUarts.kDbus) {
-                dr16_.store_status(data.uart_data.data(), data.uart_data.size());
-            }
-        }
-
         void accelerometer_receive_callback(const View::ImuAccelerometer& data) override {
             const auto timestamp = board_clock_lifter_.advance_timebase(data.timestamp_quarter_us);
             imu_.push_accelerometer_sample(data.x, data.y, data.z, timestamp);
@@ -217,7 +210,6 @@ private:
 
         device::Bmi088Ekf imu_{device::Bmi088Ekf::Config{}};
         device::BoardClockLifter board_clock_lifter_;
-        device::Dr16 dr16_;
 
         int16_t imu_bias_x = 0, imu_bias_y = 0, imu_bias_z = 0;
 

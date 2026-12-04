@@ -1,3 +1,4 @@
+#include "controller/chassis/manual_translation.hpp"
 #include "controller/pid/pid_calculator.hpp"
 
 #include <cmath>
@@ -89,8 +90,7 @@ public:
         const auto keyboard = *keyboard_;
 
         do {
-            if ((switch_left == Switch::UNKNOWN || switch_right == Switch::UNKNOWN)
-                || (switch_left == Switch::DOWN && switch_right == Switch::DOWN)) {
+            if (!remote_control_enabled(switch_left, switch_right)) {
                 reset_all_controls();
                 break;
             }
@@ -231,15 +231,8 @@ public:
         auto keyboard = *keyboard_;
         Eigen::Vector2d keyboard_move{keyboard.w - keyboard.s, keyboard.a - keyboard.d};
 
-        Eigen::Vector2d translational_velocity =
-            Eigen::Rotation2Dd{*gimbal_yaw_angle_} * (*joystick_right_ + keyboard_move);
-
-        if (translational_velocity.norm() > 1.0)
-            translational_velocity.normalize();
-
-        translational_velocity *= translational_velocity_max;
-
-        return translational_velocity;
+        return manual_translation_in_chassis(*joystick_right_ + keyboard_move, *gimbal_yaw_angle_)
+             * translational_velocity_max;
     }
 
     double update_angular_velocity_control() {

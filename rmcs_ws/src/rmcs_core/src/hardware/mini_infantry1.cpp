@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -13,27 +12,25 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 
 #include <eigen3/Eigen/Geometry>
-#include <fcntl.h>
 #include <librmcs/board/c_board.hpp>
-#include <linux/input.h>
 #include <pluginlib/class_list_macros.hpp>
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
 #include <rclcpp/node_options.hpp>
 #include <rmcs_executor/component.hpp>
-#include <sys/ioctl.h>
-#include <unistd.h>
 
+#include "controller/chassis/manual_translation.hpp"
+#include "controller/gimbal/joystick_axes.hpp"
 #include "controller/pid/pid_calculator.hpp"
 #include "filter/low_pass_filter.hpp"
 #include "hardware/device/bmi088_ekf.hpp"
 #include "hardware/device/board_clock_lifter.hpp"
 #include "hardware/device/can_packet.hpp"
 #include "hardware/device/dji_motor.hpp"
+#include "hardware/dr16_board_callback.hpp"
 
 namespace rmcs_core::hardware {
 
@@ -48,52 +45,20 @@ double read_number_parameter(rclcpp::Node& node, const std::string& name, double
              : value.as_double();
 }
 
-class Keyboard {
-public:
-    struct State {
-        std::optional<int> vertical;
-        std::optional<int> horizontal;
-        std::optional<int> space;
-        std::optional<Eigen::Vector2d> chassis_motion;
-    };
-
-    explicit Keyboard(const std::string& path)
-        : fd_(::open(path.c_str(), O_RDONLY | O_CLOEXEC)) {
-        if (fd_ < 0)
-            throw std::system_error(errno, std::generic_category(), "Cannot open keyboard " + path);
-    }
-
-    Keyboard(const Keyboard&) = delete;
-    Keyboard& operator=(const Keyboard&) = delete;
-    ~Keyboard() { ::close(fd_); }
-
-    State read() const {
-        constexpr auto kWordBits = std::numeric_limits<unsigned long>::digits;
-        std::array<unsigned long, KEY_DOWN / kWordBits + 1> pressed{};
-        if (::ioctl(fd_, EVIOCGKEY(sizeof(pressed)), pressed.data()) < 0)
-            return {};
-
-        const auto is_pressed = [&pressed](int key) {
-            return (pressed[key / kWordBits] & (1UL << (key % kWordBits))) != 0;
-        };
-
-        // Use the same W - S and A - D axes as ChassisController.
-        const auto forward = static_cast<double>(is_pressed(KEY_W)) - is_pressed(KEY_S);
-        const auto left = static_cast<double>(is_pressed(KEY_A)) - is_pressed(KEY_D);
-        return {
-            // 交换 KEY_UP 和 KEY_DOWN 可反转 1 号电机的按键方向。
-            .vertical =
-                static_cast<int>(is_pressed(KEY_DOWN)) - static_cast<int>(is_pressed(KEY_UP)),
-            .horizontal =
-                static_cast<int>(is_pressed(KEY_LEFT)) - static_cast<int>(is_pressed(KEY_RIGHT)),
-            .space = static_cast<int>(is_pressed(KEY_SPACE)),
-            .chassis_motion = Eigen::Vector2d{forward, left},
-        };
-    }
-
-private:
-    int fd_;
+struct ManualCommands {
+    std::optional<double> pitch, yaw;
+    bool run_m2006 = false;
+    std::optional<Eigen::Vector2d> chassis_motion;
 };
+
+ManualCommands manual_commands(const Dr16BoardCallback::Handset& handset) {
+    if (!rmcs_msgs::remote_control_enabled(handset.switch_left, handset.switch_right))
+        return {};
+
+    const auto axes = controller::gimbal::joystick_axes(handset.joystick_left);
+    return {axes.pitch, axes.yaw, handset.switch_left == rmcs_msgs::Switch::DOWN,
+            handset.joystick_right};
+}
 
 } // namespace
 
@@ -107,7 +72,6 @@ public:
               rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true)}
         , board_mode_{read_board_mode(*this)}
         , yaw_follow_{read_yaw_follow(*this)}
-        , keyboard_{get_parameter("keyboard_device").as_string()}
         , command_{create_partner_component<Command>(get_component_name() + "_command", *this)}
         , motor_1_{*this, *command_, "/gm6020", "", 1}
         , motor_2_{*this,       *command_,
@@ -163,7 +127,7 @@ public:
     }
 
     void update() override {
-        const auto [vertical, horizontal, space, chassis_motion] = keyboard_.read();
+        const auto input = manual_commands((board_2_ ? board_2_ : board_1_)->read_handset());
         const auto& yaw_motor = motor_2_.motor();
         std::optional<double> body_yaw_rate;
         if (chassis_rotation_enabled()) {
@@ -173,10 +137,8 @@ public:
                     get_logger(), *get_clock(), 2000,
                     "Chassis yaw rotation is waiting for the second C board IMU");
         }
-        if (!vertical)
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000, "Cannot read keyboard");
         if (board_mode_ != BoardMode::kBoard2) {
-            motor_1_.update(vertical);
+            motor_1_.update(input.pitch);
             RCLCPP_INFO_THROTTLE(
                 get_logger(), *get_clock(), 2000, "GM6020 ID 1 CAN1 feedback: %s",
                 motor_1_.motor().alive() ? "0x205 received" : "no recent 0x205");
@@ -186,7 +148,7 @@ public:
             const auto chassis_rate_in_motor_axis = body_yaw_rate.transform(
                 [this](double rate) { return yaw_follow_->direction * rate; });
             motor_2_.update(
-                horizontal, MotorControl::IdleControl::kZeroSpeed, chassis_rate_in_motor_axis);
+                input.yaw, MotorControl::IdleControl::kZeroSpeed, chassis_rate_in_motor_axis);
             relative_yaw = gimbal_yaw_in_chassis(yaw_motor);
             if (yaw_motor.alive()) {
                 constexpr double kRadToDeg = 180.0 / std::numbers::pi;
@@ -209,7 +171,7 @@ public:
             }
         }
         if (motor_m2006_) {
-            motor_m2006_->update(space);
+            motor_m2006_->update(input.run_m2006 ? std::optional{1.0} : std::nullopt);
             const auto& motor = motor_m2006_->motor();
             RCLCPP_INFO_THROTTLE(
                 get_logger(), *get_clock(), 2000, "M2006 ID %u CAN1 feedback 0x%03X: %s",
@@ -217,7 +179,7 @@ public:
                 motor.alive() ? "received" : "no recent feedback");
         }
         if (chassis_)
-            chassis_->update(chassis_motion, relative_yaw, body_yaw_rate);
+            chassis_->update(input.chassis_motion, relative_yaw, body_yaw_rate);
     }
 
 private:
@@ -343,7 +305,7 @@ private:
         }
 
         void update(
-            std::optional<int> direction, IdleControl idle_control = IdleControl::kHoldAngle,
+            std::optional<double> direction, IdleControl idle_control = IdleControl::kHoldAngle,
             std::optional<double> velocity_compensation = std::nullopt) {
             motor_.update_status();
             if (!motor_.alive())
@@ -556,9 +518,8 @@ private:
 
         WheelSpeedRatios
             wheel_speed_ratios(const Eigen::Vector2d& motion, double yaw, double rotation) const {
-            // As in ChassisController, +x points forward and +y points left.
             const Eigen::Vector2d body_velocity =
-                Eigen::Rotation2Dd{yaw} * (motion / std::max(1.0, motion.norm()));
+                controller::chassis::manual_translation_in_chassis(motion, yaw);
             const auto& longitudinal = motion_directions_[std::to_underlying(
                 body_velocity.x() >= 0.0 ? Direction::kForward : Direction::kBackward)];
             const auto& lateral = motion_directions_[std::to_underlying(
@@ -638,7 +599,7 @@ private:
         std::array<std::optional<MotorControl>, 4> wheels_;
     };
 
-    class CanBoard final : public librmcs::board::CBoard::Callback {
+    class CanBoard final : public Dr16BoardCallback {
     public:
         CanBoard(
             std::string_view serial, device::DjiMotor& motor,
@@ -748,7 +709,6 @@ private:
 
     const BoardMode board_mode_;
     const std::optional<YawFollow> yaw_follow_;
-    Keyboard keyboard_;
     std::shared_ptr<Command> command_;
     MotorControl motor_1_;
     MotorControl motor_2_;

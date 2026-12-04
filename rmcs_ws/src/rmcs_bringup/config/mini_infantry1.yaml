@@ -6,14 +6,13 @@ rmcs_executor:
 
 mini_infantry1_hardware:
   ros__parameters:
-    # 板卡模式：board1 运行 GM6020 ID 1（上下键），board2 运行 GM6020 ID 2（左右键）、M2006（空格）和底盘（WASD），both 运行两块板。
+    # board1 控制 GM6020 ID 1，board2 控制 GM6020 ID 2、M2006 和底盘，both 使用两块板。
+    # DR16 接当前启用板的 DBUS 口，双板模式接 board2。DT7 失联或两个拨杆均在下档时，所有电机零输出。
     board_mode: "board2"
 
     # ID 1 电机所在 C 板的 USB 序列号。只有一块兼容 C 板时可留空自动选板。
     board_serial: "D4-CDEA-E7A7-6B0C-CAFD-ED52-DF91"
-    # Set to the local keyboard's readable Linux evdev device.
-    keyboard_device: "/dev/input/by-id/usb-_VGN_Neon68_Extreme-event-kbd"
-    # CAN1 上 ID 1 电机的目标转速大小（rpm），由上、下方向键控制。
+    # DT7 左摇杆前后控制俯仰，满杆时 ID 1 电机的目标转速大小（rpm）。
     target_speed_rpm: 30.0
 
     # ID 1 锁角外环，角度误差单位为 rad，输出为目标角速度（rad/s）。
@@ -32,17 +31,17 @@ mini_infantry1_hardware:
       output_min: -1.2
       output_max: 1.2
 
-    # 云台 yaw 轴（CAN1 GM6020 ID 2）。左键为正转，右键为反转。
+    # DT7 左摇杆左右控制偏航（CAN1 GM6020 ID 2）。
     motor_2:
       # ID 2 所在 C 板的 USB 序列号。留空时，both 模式共用第一块板，board2 模式自动选唯一接入的板。
       board_serial: "D4-64F9-ABFB-B780-6C7E-FF47-6E93"
       # CAN1 可保留其他外设。0x1FF 组帧中，本组件给未分配的电机槽位发送零指令。
 
-      # 按住方向键时云台相对外界的目标转速大小（rpm），填正数。
+      # 满杆时云台相对外界的目标转速大小（rpm），填正数。
       target_speed_rpm: 30.0
 
       # 速度 PID，输入速度误差（rad/s），输出电压控制量。
-      # 松键后目标为相对外界 0 rpm，速度环根据车身 IMU 的角速度补偿转向。
+      # 摇杆回中后目标为相对外界 0 rpm，速度环根据车身 IMU 的角速度补偿转向。
       speed_pid:
         kp: 0.08
         ki: 0.0006
@@ -55,11 +54,11 @@ mini_infantry1_hardware:
 
     # M2006 P36 + C610 接在第二块 C 板的 CAN1，使用 motor_2.board_serial 选板。
     m2006:
-      enabled: true  # 空格按住时运行，松开时输出零转矩。
+      enabled: true  # 左上拨杆 S2 在下档且遥控允许输出时运行空载 M2006，其余档位输出零转矩。
       # 须与 C610 实物设置一致。ID 5 使用 0x205 反馈，第二块板的 CAN1 上须由 C610 独占。
       can_id: 5
       target_speed_rpm: 100.0  # 减速箱输出轴目标转速，单位 rpm，填正数。
-      reversed: true  # 改为 true 反转。
+      reversed: false  # 改为 true 反转。
       torque_limit_nm: 0.3  # 速度 PID 的双向输出轴转矩指令上限，单位 N·m。
 
       # 速度误差单位为 rad/s，PID 输出转矩指令。
@@ -72,13 +71,13 @@ mini_infantry1_hardware:
 
     # 四个 M3508 + C620 共用第二块 C 板的 CAN1，通过 0x200 组帧控制。
     chassis:
-      enabled: true  # WASD 的相反方向抵消。无平移指令且车身对齐后锁角。
+      enabled: true  # DT7 右摇杆控制平移，摇杆回中且车身对齐后锁角。
       target_output_speed_rpm: 80.0  # 减速箱输出轴目标转速上限（rpm）。
       # 每个 M3508 输出轴的双向转矩指令上限（N·m，0.0～6.0），修改后重启生效。
       torque_limit_nm: 6.0
 
       yaw_follow:
-        enabled: true  # WASD 以云台当前朝向作为前方。
+        enabled: true  # 右摇杆前推时以云台当前朝向作为前方。
         rotate_chassis: true  # 底盘主动转身对齐云台，第二块 C 板的 IMU 提供车身转速补偿。
         # 云台对齐底盘正前方时，填写日志 yaw encoder raw 的值（0~8191）。
         # -1 表示零点待标定，此时底盘保持锁角。修改后重启。
@@ -101,10 +100,10 @@ mini_infantry1_hardware:
       # 按 CAN ID 1、2、3、4 排列，对应俯视图的右上、左上、左下、右下。
       # 从输出轴朝机身看，1 为顺时针，-1 为逆时针。
       motion_directions:
-        forward: [1, -1, -1, 1]   # W 前进
-        backward: [-1, 1, 1, -1]  # S 后退
-        left: [1, 1, -1, -1]      # A 左移
-        right: [-1, -1, 1, 1]     # D 右移
+        forward: [1, -1, -1, 1]
+        backward: [-1, 1, 1, -1]
+        left: [1, 1, -1, -1]
+        right: [-1, -1, 1, 1]
 
       # 四轮共用 PID 参数，各轮独立计算。角度误差为 rad，输出目标角速度为 rad/s。
       angle_pid:

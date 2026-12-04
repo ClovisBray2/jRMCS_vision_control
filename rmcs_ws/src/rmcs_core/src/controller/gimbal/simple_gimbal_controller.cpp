@@ -12,6 +12,7 @@
 #include <rmcs_msgs/mouse.hpp>
 #include <rmcs_msgs/switch.hpp>
 
+#include "controller/gimbal/joystick_axes.hpp"
 #include "controller/gimbal/two_axis_gimbal_solver.hpp"
 
 namespace rmcs_core::controller::gimbal {
@@ -84,8 +85,7 @@ public:
         auto switch_left = *switch_left_;
 
         using namespace rmcs_msgs;
-        if ((switch_left == Switch::UNKNOWN || switch_right == Switch::UNKNOWN)
-            || (switch_left == Switch::DOWN && switch_right == Switch::DOWN))
+        if (!remote_control_enabled(switch_left, switch_right))
             return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetDisabled());
 
         // Disable gimbal control while a depended motor is offline, otherwise a
@@ -134,12 +134,13 @@ public:
         constexpr double joystick_sensitivity = 0.004;
         constexpr double mouse_sensitivity = 0.5;
 
-        double yaw_shift = value_abs_clamp(
-            joystick_sensitivity * (joystick_left_->y() - joystick_left_bias_y_)
-            + mouse_sensitivity * mouse_velocity_->y());
-        double pitch_shift = value_abs_clamp(
-            -joystick_sensitivity * (joystick_left_->x() - joystick_left_bias_x_)
-            + mouse_sensitivity * mouse_velocity_->x());
+        const auto stick = joystick_axes(
+            *joystick_left_ - Eigen::Vector2d{joystick_left_bias_x_, joystick_left_bias_y_},
+            joystick_sensitivity);
+        const double yaw_shift =
+            value_abs_clamp(stick.yaw + mouse_sensitivity * mouse_velocity_->y());
+        const double pitch_shift =
+            value_abs_clamp(stick.pitch + mouse_sensitivity * mouse_velocity_->x());
 
         return two_axis_gimbal_solver.update(
             TwoAxisGimbalSolver::SetControlShift(yaw_shift, pitch_shift));
