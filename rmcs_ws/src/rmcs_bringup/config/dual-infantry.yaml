@@ -1,8 +1,3 @@
-# =============================================================================
-# 比赛用配置
-# 调试（键盘控底盘 / 虚拟遥控 / 绕过热量）请用: robot:=dual-infantry-debug
-# =============================================================================
-
 rmcs_executor:
   ros__parameters:
     update_rate: 1000.0
@@ -35,6 +30,7 @@ rmcs_executor:
       - rmcs_core::controller::chassis::ChassisController -> chassis_controller
       - rmcs_core::controller::chassis::JChassisPowerController -> chassis_power_controller
       - rmcs_core::controller::chassis::JOmniWheelController -> omni_wheel_controller
+
       - rmcs_core::controller::diagnosis::Diagnosis -> diagnosis
       - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
 
@@ -53,8 +49,7 @@ value_broadcaster:
       - /debug/sliding_value
       - /chassis/power
       - /chassis/supercap/voltage
-      # value_broadcaster 只转发 double，DirectionVector 无法广播
-      #- /chassis/control_velocity
+      - /chassis/control_velocity
       - /chassis/control_power_limit
 
 
@@ -63,36 +58,15 @@ auto_aim_capturer:
     # Hardware-triggered capture is not wired yet: the camera exposure signal must be routed to a
     # C-board GPIO channel and `camera_sync_gpio_channel` set under `dual_infantry_hardware` below.
     # Once that is done, flip this to true so the capturer pairs frames with the board clock.
-    use_hardware_sync: false            # GPIO 没接线就保持 false
+    use_hardware_sync: false
     # camera_name: ""
-    exposure_us: 2000.0                 # 先默认，赛场偏暗就加大（如 3000），偏亮减小
-    gain: 16.9807                       # 优先加曝光，增益能不加就不加（噪声大）
-    framerate: 249.1                    # 先保持；降帧率可以换更长曝光
-    invert_image: false
+    # exposure_us: 2000.0
+    # gain: 16.9807
+    # framerate: 249.1
+    # invert_image: false
     # rls_tau_sec: 10.0
     # delay_ms: 0.0
 
-auto_aim_component:
-  ros__parameters:
-    manual_shoot: false          # 开火交给遥控/自瞄逻辑
-    enable_rune: true            # 允许打符
-    track_ids: [FULL]            # 全兵种跟踪；也可换成具体兵种列表
-    camera_translation: [0., 0., 0.]   # 待标定，见第三步
-    fire_control:
-      bullet_speed: 22.5         # 待标定，见第三步
-      shoot_delay: 0.0
-      offset_yaw: 0.0
-      offset_pitch: 0.0
-      attack_window: 60.0
-      degraded_angle_speed: 12.0
-      window_redundancy: 0.8
-      window_hysteresis: 0.2
-      attack_preaim: false
-      require_stable_command: true
-      yaw_tolerance: 0.07
-      pitch_tolerance: 0.04
-      rune_idle_duration: 0.4
-      rune_shoot_duration: 0.2
 
 dual_infantry_hardware:
   ros__parameters:
@@ -104,7 +78,7 @@ dual_infantry_hardware:
     # Migrated from reATRM dual-infantry (v2); re-calibrate on the real robot.
     bottom_yaw_motor_zero_point: 6705
     top_yaw_motor_zero_point: 7850
-    pitch_motor_zero_point: 29524
+    pitch_motor_zero_point: 35030
 
     imu_bias_x: 3
     imu_bias_y: 8
@@ -165,6 +139,7 @@ dual_yaw_solver:
 
 chassis_controller:
   ros__parameters:
+
     translational_velocity_max: 99.0
     angular_velocity_max: 25.0
 
@@ -250,10 +225,9 @@ bullet_feeder_velocity_pid_controller:
     measurement: /gimbal/bullet_feeder/velocity
     setpoint: /gimbal/bullet_feeder/control_velocity
     control: /gimbal/bullet_feeder/control_torque
-    # 迁移 v2 时漏掉的增益，原值全 0 导致力矩恒为 0（看起来像卡弹）
-    kp: 1.0
+    kp: 0.0
     ki: 0.0
-    kd: 20.0
+    kd: 0.0
 
 diagnosis:
   ros__parameters:
@@ -266,8 +240,8 @@ diagnosis:
       - /gimbal/bullet_feeder
       - /chassis/left_front_wheel
       - /chassis/right_front_wheel
-      - /chassis/right_back_wheel
       - /chassis/left_back_wheel
+      - /chassis/right_back_wheel
 
     enable_motor_check: true
     enable_supercap_check: true
