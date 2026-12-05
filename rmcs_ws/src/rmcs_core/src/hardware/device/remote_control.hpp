@@ -8,6 +8,7 @@
 #include <rmcs_msgs/mouse.hpp>
 #include <rmcs_msgs/switch.hpp>
 
+#include "hardware/device/debug_remote.hpp"
 #include "hardware/device/dr16.hpp"
 #include "hardware/device/et08a.hpp"
 #include "hardware/device/vt13.hpp"
@@ -16,6 +17,7 @@ namespace rmcs_core::hardware::device {
 
 /*
 遥控输入仲裁：
+- 注册了 DebugRemote：debug 主控 | 仅调试用，无遥控器时代替 dr16 / vt13
 - vt13 valid S挡：vt13主控 | 比赛用
 - vt13 valid C挡：等同于dr16双下 | 疯车救车
 - 其他情况使用主手柄，绑定 ET08A 时选 ET08A，否则选 DR16
@@ -54,6 +56,9 @@ public:
 
     void register_dr16(Dr16* dr16) { dr16_ = dr16; }
     void register_vt13(Vt13* vt13) { vt13_ = vt13; }
+    // 调试用虚拟遥控：注册后优先级最高，取代 dr16 / vt13。
+    // 只有开 debug_remote_enable 时才会被注册，赛场路径不会创建它。
+    void register_debug_remote(DebugRemote* debug) { debug_ = debug; }
     void register_et08a(const Et08a* et08a) { et08a_ = et08a; }
 
     void update() {
@@ -75,7 +80,8 @@ public:
         *mouse_output_ = snapshot.mouse;
         *keyboard_output_ = snapshot.keyboard;
 
-        if (!et08a_ && dr16_ && dr16_->valid()) {
+        // 旋钮只来自 dr16；调试模式 / ET08A 主控 / dr16 无效时都清零
+        if (!debug_ && !et08a_ && dr16_ && dr16_->valid()) {
             *rotary_knob_output_ = dr16_->rotary_knob();
             *rotary_knob_switch_output_ = dr16_->rotary_knob_switch();
         } else {
@@ -86,6 +92,7 @@ public:
 
 private:
     enum class ControlSource {
+        kDebug,
         kDr16,
         kEt08a,
         kVt13Sport,
@@ -120,6 +127,9 @@ private:
     }
 
     ControlSource select_control_source() const {
+        if (debug_)
+            return ControlSource::kDebug;
+
         if (vt13_ && vt13_->valid()) {
             switch (vt13_->mode_switch()) {
             case Vt13::ModeSwitch::kSport: return ControlSource::kVt13Sport;
@@ -138,6 +148,16 @@ private:
     Snapshot build_snapshot(ControlSource source, const Et08a::Status& et08a_status) const {
         Snapshot snapshot{};
         switch (source) {
+        case ControlSource::kDebug:
+            snapshot.joystick_right = debug_->joystick_right();
+            snapshot.joystick_left = debug_->joystick_left();
+            snapshot.switch_right = debug_->switch_right();
+            snapshot.switch_left = debug_->switch_left();
+            snapshot.mouse_velocity = debug_->mouse_velocity();
+            snapshot.mouse_wheel = debug_->mouse_wheel();
+            snapshot.mouse = debug_->mouse();
+            snapshot.keyboard = debug_->keyboard();
+            break;
         case ControlSource::kDr16:
             snapshot.joystick_right = dr16_->joystick_right();
             snapshot.joystick_left = dr16_->joystick_left();
@@ -178,6 +198,7 @@ private:
 
     Dr16* dr16_{nullptr};
     Vt13* vt13_{nullptr};
+    DebugRemote* debug_{nullptr};
     const Et08a* et08a_{nullptr};
 
     rmcs_executor::Component::OutputInterface<Eigen::Vector2d> joystick_right_output_;

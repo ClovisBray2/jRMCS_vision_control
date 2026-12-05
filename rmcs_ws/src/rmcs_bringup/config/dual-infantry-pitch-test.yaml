@@ -1,0 +1,139 @@
+# =============================================================================
+# pitch 小力矩闭环测试配置
+#   ros2 launch rmcs_bringup rmcs.launch.py robot:=dual-infantry-pitch-test
+#
+# 只加载 pitch 控制链：
+#   - 不含底盘运动学、摩擦轮、拨弹盘、自瞄
+#   - 不含 yaw 力矩控制器（dual_yaw_controller 未加载），yaw 电机拿不到力矩
+#   - 底盘只加载 KeyboardChassisTeleop 提供 chassis 模式信号，速度限幅为 0
+#
+# 分两步：
+#   第一步（当前）：pitch_velocity PID 输出限幅 0，只验证控制方向，电机不出力
+#   第二步：确认方向后把输出限幅改成 ±0.2 N·m 再启动
+# =============================================================================
+
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::DualInfantry -> dual_infantry_hardware
+
+      # pitch 控制链
+      - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
+      - rmcs_core::controller::gimbal::DualYawSolver -> dual_yaw_solver
+      - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_err_pid_controller
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
+
+      # 只用来提供 /chassis/control_mode 和 /chassis/is_spinning_forward（dual_yaw_solver 需要）
+      - rmcs_core::controller::chassis::KeyboardChassisTeleop -> chassis_controller
+
+      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+
+
+value_broadcaster:
+  ros__parameters:
+    publish_divider: 10
+    forward_list:
+      - /gimbal/pitch/raw_angle
+      - /gimbal/pitch/angle
+      - /gimbal/pitch/velocity
+      - /gimbal/pitch/velocity_filtered
+      - /gimbal/pitch/velocity_imu
+      - /gimbal/pitch/control_angle_error
+      - /gimbal/pitch/control_velocity
+      - /gimbal/pitch/control_torque
+      - /gimbal/pitch/torque
+      - /gimbal/pitch/error_code
+
+
+dual_infantry_hardware:
+  ros__parameters:
+    board_serial_top_board: "D4-2EEA-E236-F8E4-62C8-9974-F3A5"
+    board_serial_bottom_board: "D4-7C74-3B6F-7B82-B341-E573-0470"
+
+    # 启用虚拟遥控：让拨杆处于 MIDDLE，gimbal_controller 才会使能 pitch 控制
+    # （真实遥控不在时是 UNKNOWN，控制器会整体禁用）
+    debug_remote_enable: true
+
+    bottom_yaw_motor_zero_point: 6705
+    top_yaw_motor_zero_point: 7850
+    pitch_motor_zero_point: 29524
+
+    imu_bias_x: 3
+    imu_bias_y: 8
+    imu_bias_z: 2
+
+    camera_sync_gpio_channel: -1
+
+
+gimbal_controller:
+  ros__parameters:
+    shift_control_clamp: 0.0045
+
+    # 实测：IMU 校准可能耗时 4s，延迟期间云台自由漂移，因此默认关闭。
+    # 仅保留参数入口，后续做“等待期间本地保持力矩”时再启用。
+    startup_delay_sec: 0.0
+    startup_hold_current: false
+
+    # 关节角限位（水平为 0，向上为负，向下为正）
+    upper_limit: -0.28
+    lower_limit: 0.35
+
+    joystick_left_bias_y: 0.0
+    joystick_left_bias_x: 0.0
+
+    depond_motors:
+      - /gimbal/pitch
+      - /gimbal/top_yaw
+      - /gimbal/bottom_yaw
+
+    yaw_upper_limit: 1000000.0
+    yaw_lower_limit: -1000000.0
+
+
+dual_yaw_solver:
+  ros__parameters:
+    top_yaw_limit: 0.7854
+    spin_angle_bias: 0.0
+
+
+# 第一步：只算方向，不输出力矩
+pitch_angle_err_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/control_angle_error
+    control: /gimbal/pitch/control_velocity
+    kp: 6.0
+    ki: 0.0
+    kd: 1.5
+    integral_min: -5.0
+    integral_max: 5.0
+    output_min: -1.5
+    output_max: 1.5
+    integral_split_min: -0.5
+    integral_split_max: 0.5
+
+
+# 速度环用低通后的电机速度，减少 12 位速度反馈的量化台阶
+pitch_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/velocity_filtered
+    setpoint: /gimbal/pitch/control_velocity
+    control: /gimbal/pitch/control_torque
+    kp: 1.2
+    ki: 0.0
+    kd: 0.0
+    integral_min: -2.0
+    integral_max: 2.0
+    # 键盘跟踪验证：±0.6 N·m
+    output_min: -0.6
+    output_max: 0.6
+    integral_split_min: -2.0
+    integral_split_max: 2.0
+
+
+# 只为满足 dual_yaw_solver 的必需输入，速度限幅 0 保证底盘不动
+chassis_controller:
+  ros__parameters:
+    translational_velocity_max: 0.0
+    angular_velocity_max: 0.0
+    command_timeout: 0.5

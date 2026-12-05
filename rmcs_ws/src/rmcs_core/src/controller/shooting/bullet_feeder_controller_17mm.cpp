@@ -36,6 +36,9 @@ public:
 
         single_shot_max_stop_delay_ = static_cast<int>(
             std::round(1000.0 * get_parameter("single_shot_max_stop_delay").as_double()));
+        // 单发模式总开关：默认开启（赛场行为不变）；调试时可在 yaml 关掉，
+        // 避免 /auto_aim/single_shoot 无人发布时把控制器锁在 SINGLE 模式。
+        single_shot_enabled_ = get_parameter_or("single_shot_enabled", true);
 
         bullet_allowance_default_ =
             get_parameter_or("bullet_allowance_default", static_cast<std::int64_t>(100));
@@ -114,7 +117,7 @@ public:
                 }
 
                 shoot_mode = temporary_single_shot_counter_ > 0 ? ShootMode::SINGLE : shoot_mode;
-                if (current_single_shoot)
+                if (single_shot_enabled_ && current_single_shoot)
                     shoot_mode = ShootMode::SINGLE;
 
                 if (*bullet_fired_)
@@ -220,6 +223,7 @@ private:
     int bullet_feeder_eject_time_, bullet_feeder_deep_eject_time_;
 
     int single_shot_max_stop_delay_, single_shot_stop_counter_ = 0;
+    bool single_shot_enabled_ = true;
 
     std::int64_t bullet_allowance_default_ = 100;
 
