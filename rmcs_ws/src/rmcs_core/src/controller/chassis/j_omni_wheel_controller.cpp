@@ -27,9 +27,9 @@ public:
         : Node(
               get_component_name(),
               rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true))
-        , translational_velocity_pid_calculator_(5.0, 0.01, 0.0) //2 路 （vx, vy）
-        , angular_velocity_pid_calculator_(5.0, 0.0, 0.0)        //1 路 （wz）
-        , wheel_velocity_pid_(0.6, 0.0, 0.0) {                   //4 路 （四个轮子）
+        , translational_velocity_pid_calculator_(5.0, 0.0, 0.0)
+        , angular_velocity_pid_calculator_(5.0, 0.0, 0.0)
+        , wheel_velocity_pid_(0.6, 0.0, 0.0) {
         get_parameter("mass", mess_);
         get_parameter("moment_of_inertia", moment_of_inertia_);
         get_parameter("chassis_radius_x", chassis_radius_x_);
@@ -37,29 +37,25 @@ public:
         get_parameter("wheel_radius", wheel_radius_);
         get_parameter("spinning_bias_adjust", spinning_bias_adjust_);
         get_parameter("spinning_bias_coefficient", spinning_bais_coefficient_);
-        power_limit_default_ = get_parameter_or("power_limit_default", 45.0);     //裁判没数据时的功率上限
-        //注意最后一行用了`get_parameter_or` （带默认值），前 7 行用`get_parameter` （必须存在）。
-
-        translational_velocity_pid_calculator_.integral_min.setConstant(-100.0);
-        translational_velocity_pid_calculator_.integral_max.setConstant(100.0);
+        power_limit_default_ = get_parameter_or("power_limit_default", 45.0);
 
         register_input("/chassis/left_front_wheel/max_torque", wheel_motor_max_control_torque_);
 
-        register_input("/remote/rotary_knob", rotary_knob_);        //旋纽
+        register_input("/remote/rotary_knob", rotary_knob_);
         register_input("/chassis/left_front_wheel/velocity", left_front_velocity_);
         register_input("/chassis/left_back_wheel/velocity", left_back_velocity_);
         register_input("/chassis/right_back_wheel/velocity", right_back_velocity_);
         register_input("/chassis/right_front_wheel/velocity", right_front_velocity_);
 
-        register_input("/chassis/left_front_wheel/alive", left_front_alive_);    //轮子存活
+        register_input("/chassis/left_front_wheel/alive", left_front_alive_);
         register_input("/chassis/left_back_wheel/alive", left_back_alive_);
         register_input("/chassis/right_front_wheel/alive", right_front_alive_);
         register_input("/chassis/right_back_wheel/alive", right_back_alive_);
 
         register_input("/chassis/control_velocity", chassis_control_velocity_);
-        register_input("/chassis/control_power_limit", power_limit_, false);    //`required = false` 时“没发布者”会不会报错
+        register_input("/chassis/control_power_limit", power_limit_, false);
 
-        register_input("/gimbal/yaw/angle", gimbal_yaw_angle_, false);   //云台 yaw 角
+        register_input("/gimbal/yaw/angle", gimbal_yaw_angle_, false);
 
         register_output(
             "/chassis/left_front_wheel/control_torque", left_front_control_torque_, nan_);
@@ -94,7 +90,7 @@ public:
             wheel_alive_protecter_.reset(1'000);
             wheel_enable_ = false;
         }
-        if (wheel_alive_protecter_.tick()) //判断的是“ 连续 1 秒没再掉线 ”
+        if (wheel_alive_protecter_.tick())
             wheel_enable_ = true;
 
         if (std::isnan(chassis_control_velocity_->vector[0]) || !wheel_enable_) {
@@ -108,27 +104,19 @@ public:
         }
 
         Eigen::Vector4d wheel_velocities = {
-            *left_front_velocity_, *left_back_velocity_,
-            *right_back_velocity_, *right_front_velocity_
+            *left_front_velocity_, *left_back_velocity_,  //
+            *right_back_velocity_, *right_front_velocity_ //
         };
 
-        const auto chassis_velocity = calculate_chassis_velocity(wheel_velocities);    //先正解,`wheel_velocities` 是 4 个轮子的实际转速
-        auto chassis_control_torque = calculate_chassis_control_torque(chassis_velocity);    
-        //`chassis_velocity` 是一个 3 维向量`(vx, vy, wz)`
-        //`chassis_velocity` 实际速度
-        //`chassis_control_velocity_` 目标速度在运行calculate_chassis_control_torque读进去了
-        //chassis_control_torque为`ChassisControlTorque` 结构体（下面 132-137 行会看）
+        const auto chassis_velocity = calculate_chassis_velocity(wheel_velocities);
+        auto chassis_control_torque = calculate_chassis_control_torque(chassis_velocity);
         const auto wheel_pid_torques =
             calculate_wheel_pid_torques(wheel_velocities, chassis_velocity);
-        // 1. 逆解：用"实际车速"算出"理论上 4 个轮子该转多快"
-        // 2. 与实际轮速相减
-        //获得修正四个修正力矩
 
         Eigen::Vector3d constrained_result = constrain_chassis_control_torque(
             wheel_velocities, chassis_control_torque, wheel_pid_torques);
         chassis_control_torque.torque = constrained_result.head<2>();
         illegal_power_ = constrained_result.z();
-        //constrain_chassis_control_torque会输出三个:`x` 约束后的平移力矩大小 `y` 约束后的旋转力矩 `z` 超了多少（期望 - 实际）
 
         const auto wheel_control_torques =
             calculate_wheel_control_torques(chassis_control_torque, wheel_pid_torques);
@@ -141,11 +129,10 @@ public:
 
 private:
     struct ChassisControlTorque {
-        Eigen::Vector2d torque;       
-        // 平移大小 + 旋转力矩：`torque.x()` 平移力矩的大小 N·m 非负（标量）`torque.y()` 旋转力矩 N·m 带符号（正=逆时针）
+        Eigen::Vector2d torque;
         Eigen::Vector2d lambda;
-        Eigen::Vector2d torque_vector;   //力矩向量 向量对应的标量就是平移
-        double control_vector_angle;    //目标速度 的方向角
+        Eigen::Vector2d torque_vector;
+        double control_vector_angle;
     };
 
     void reset_all_controls() {
@@ -195,7 +182,6 @@ private:
             translational_torque_direction = translational_torque / result.torque.x();
         else
             translational_torque_direction = Eigen::Vector2d::UnitX();
-            // == translational_torque_direction = Eigen::Vector2d{0, 1};
         auto& [x, y] = translational_torque_direction;
         result.lambda = {-x + y, -x - y};
 
@@ -208,9 +194,9 @@ private:
         double a_plus_b = chassis_radius_x_ + chassis_radius_y_;
         Eigen::Vector4d wheel_control_velocity = {
             -x + y + a_plus_b * z,
-            -x - y + a_plus_b * z,
+            -x - y + a_plus_b * z,                        //
             +x - y + a_plus_b * z,
-            +x + y + a_plus_b * z,
+            +x + y + a_plus_b * z,                        //
         };
         wheel_control_velocity *= -1 / (std::numbers::sqrt2 * wheel_radius_);
         return wheel_velocity_pid_.update(wheel_control_velocity - wheel_velocities);
@@ -230,18 +216,15 @@ private:
         const double rhombus_top = (friction_coefficient_ * mess_ * g_ * wheel_radius_) / 4;
         const double rhombus_right = rhombus_top / std::max(std::abs(lambda_1), std::abs(lambda_2));
 
-        //P_i = k1·τ_i² + τ_i·ω_i + k2·ω_i²，这个公式具象化再按系数分配                               X和Y是待求的平移和旋转力矩
-                                                                                                 //X 的上界 = min(x_max, rhombus_right)   ← 期望和摩擦的双重限制
-                                                                                                 //Y 的上界 = min(|y_max|, rhombus_top)
-        const double a = 4 * k1_;                                                                //X² 系数
-        const double b = 0;                                                                      //XY 系数
-        const double c = 4 * k1_;                                                                //Y² 系数
-        const double d = lambda_1 * (w1 - w3 + 2 * k1_ * (t1 - t3))                              //X 的一次项系数
+        const double a = 4 * k1_;
+        const double b = 0;
+        const double c = 4 * k1_;
+        const double d = lambda_1 * (w1 - w3 + 2 * k1_ * (t1 - t3))  //
                        + lambda_2 * (w2 - w4 + 2 * k1_ * (t2 - t4));
-        const double e = y_sign * (2 * k1_ * wheel_pid_torques.sum() + wheel_velocities.sum());  //Y 的一次项系数
+        const double e = y_sign * (2 * k1_ * wheel_pid_torques.sum() + wheel_velocities.sum());
         const double f = k1_ * wheel_pid_torques.array().pow(2).sum()
                        + (wheel_pid_torques.array() * wheel_velocities.array()).sum()
-                       + k2_ * wheel_velocities.array().pow(2).sum()                             //常数项
+                       + k2_ * wheel_velocities.array().pow(2).sum() //
                        - no_load_power_ - *power_limit_;
 
         Eigen::Vector3d result;
@@ -258,7 +241,7 @@ private:
         auto& [lambda_1, lambda_2] = chassis_control_torque.lambda;
         Eigen::Vector2d reference_torque =
             Eigen::Rotation2Dd{-chassis_control_torque.control_vector_angle}
-            * chassis_control_torque.torque_vector;                //将力矩分为沿着目标速度方向和垂直于目标速度方向
+            * chassis_control_torque.torque_vector;
 
         // Torque redistribution
         if (chassis_control_torque.torque.x() > 0) {
