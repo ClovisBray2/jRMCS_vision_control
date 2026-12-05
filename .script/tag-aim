@@ -1,0 +1,44 @@
+#!/bin/bash
+# 车上「相机识别 + 云台瞄准视觉标签」启动脚本。
+#
+# 链路（由 bringup 配置加载，本脚本只负责拉起标签识别）：
+#   auto_aim_capturer 采集 -> camera_preview 发 /camera/image_raw
+#   -> tag_detect.py（本脚本启动）识别 ArUco -> /tag_detect/markers
+#   -> rmcs::TagAimComponent（rmcs_executor 内）-> /tag_aim/*
+#   -> SimpleGimbalController -> 云台把枪口 +x 对准标签
+#
+# 用法:
+#   tag-aim [marker_size] [compressed_fps] [max_rate]
+#     marker_size    标签黑边实测边长（米）：
+#                      A4 打印的 12cm 标签 -> 0.12（默认）
+#                      手机屏幕显示的 4cm 标签 -> 0.04
+#     compressed_fps Foxglove 看的 JPEG 压缩图帧率（默认 15，可调 20~30）
+#     max_rate       识别处理帧率上限（默认 30）
+#
+# 前置条件（在另一终端）:
+#   set-robot dual-sentry-tag-test && launch-rmcs   # 推荐：标签测试专用，不跑装甲板自瞄，帧率高
+#   （或 set-robot dual-sentry && launch-rmcs       # 完整配置，但 OpenVINO 自瞄会吃满 CPU 拖低帧率）
+#
+# 注意:
+#   - 只有配置里加载了 rmcs::TagAimComponent + 云台控制器时云台才会动；
+#     只跑 tag-test / 裸板配置时本脚本只做识别，不会驱动云台。
+#   - 看标签画面（推荐 Foxglove）: Image 面板选 /tag_detect/annotated/compressed
+#     （本脚本调用的 tag_detect.py 自动发布，JPEG 压缩）；
+#     用 ffplay 的话: `tag-stream 5001` + 宿主机 ffplay foxglove/tag_detect.sdp。
+#   - 看 3D 标签位置: Foxglove 3D 面板固定帧 odom_imu，打开 /tag_aim/marker。
+#   - 停止本脚本（Ctrl+C）后云台自动回到手动控制。
+source ~/env_setup.bash
+ROOT="${RMCS_PATH:-/workspaces/RMCS}"
+MARKER_SIZE="${1:-0.12}"
+COMPRESSED_FPS="${2:-15}"
+MAX_RATE="${3:-30}"
+
+if ! pgrep -f "[r]mcs_executor" >/dev/null 2>&1; then
+    echo "警告：rmcs_executor 未运行。"
+    echo "      请先在另一终端执行：set-robot dual-sentry-tag-test && launch-rmcs"
+    echo "      （云台控制器与 TagAimComponent 都在 rmcs_executor 里；"
+    echo "        只跑本脚本只能识别标签，云台不会动。）"
+    echo
+fi
+
+exec "${ROOT}/.script/tag-detect" "${MARKER_SIZE}" "${COMPRESSED_FPS}" "${MAX_RATE}"

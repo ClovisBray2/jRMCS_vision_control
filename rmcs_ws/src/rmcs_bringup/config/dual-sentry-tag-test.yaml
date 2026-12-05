@@ -1,0 +1,317 @@
+# =====================================================================================
+# dual-sentry-tag-test.yaml —— 视觉标签测试专用配置（dual-sentry 的高帧率版本）
+#
+# 用途：相机看标签 / 标签瞄准 / 复写纸统计时使用。相比 dual-sentry.yaml：
+#   1. 不加载 rmcs::AutoAimComponent（装甲板自瞄）：
+#      它在 x86 开发机上跑 OpenVINO 推理 60fps、还往 RTP 推可视化流，会吃满十几个核
+#      （实测 load 24/24、rmcs_executor 1100%+ CPU），把相机预览拖到 ~8fps、
+#      tag_detect 只有 ~3~5fps。标签链路（capturer -> camera_preview -> tag_detect
+#      -> TagAimComponent -> 云台）完全不需要它。
+#      需要装甲板自瞄时改用 dual-sentry.yaml，或把下面注释掉的组件行/参数块恢复。
+#   2. auto_aim_capturer 采集帧率 60 -> 30（标签测试 30fps 足够，进一步降负载）。
+#
+# 用法：
+#   set-robot dual-sentry-tag-test && launch-rmcs
+#   另一个终端：tag-detect 0.12（或 tag-aim 0.12）
+#
+# 注意：本配置只做标签相关功能，装甲板自瞄/火控不在其中。
+# =====================================================================================
+
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::DualSentry -> dual_sentry_hardware
+
+      - rmcs_core::referee::Status -> referee_status
+      - rmcs_core::referee::Command -> referee_command
+
+      - rmcs_core::referee::command::Interaction -> referee_interaction
+      - rmcs_core::referee::command::interaction::Ui -> referee_ui
+      - rmcs_core::referee::app::ui::DualSentry -> dual_sentry_ui
+
+      - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
+      - rmcs_core::controller::gimbal::DualYawSolver -> dual_yaw_solver
+      - rmcs_core::controller::gimbal::DualYawController -> dual_yaw_controller
+      - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_err_pid_controller
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
+
+      - rmcs_core::controller::shooting::FrictionWheelController -> friction_wheel_controller
+      - rmcs_core::controller::shooting::HeatController -> heat_controller
+      - rmcs_core::controller::shooting::BulletFeederController17mm -> bullet_feeder_controller
+      - rmcs_core::controller::pid::PidController -> left_friction_velocity_pid_controller
+      - rmcs_core::controller::pid::PidController -> right_friction_velocity_pid_controller
+      - rmcs_core::controller::pid::PidController -> bullet_feeder_velocity_pid_controller
+
+      - rmcs_core::controller::chassis::ChassisController -> chassis_controller
+      - rmcs_core::controller::chassis::JChassisPowerController -> chassis_power_controller
+      - rmcs_core::controller::chassis::JOmniWheelController -> omni_wheel_controller
+
+      # 标签测试：不加载装甲板自瞄（OpenVINO 推理会吃满 CPU，把相机帧率拖到 ~8fps）。
+      # 需要装甲板自瞄时改用 dual-sentry.yaml，或恢复下面这一行：
+      # - rmcs::AutoAimComponent -> auto_aim_component
+      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      - rmcs::CameraPreviewComponent -> camera_preview
+      # 视觉标签瞄准桥：订阅 tag_detect.py 发布的 /tag_detect/markers，
+      # 把标签方向发给 SimpleGimbalController（不参与火控/发弹）。
+      - rmcs::TagAimComponent -> tag_aim
+
+      - rmcs_core::controller::diagnosis::Diagnosis -> diagnosis
+      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+
+value_broadcaster:
+  ros__parameters:
+    # 标签测试时降低转发频率：10 个 double 话题默认按 1kHz 发布，没必要；10 表示每 10 个
+    # 控制周期发一次（100Hz）
+    publish_divider: 10
+    forward_list:
+      - /gimbal/pitch/angle
+      - /gimbal/pitch/raw_angle
+      - /debug/top_yaw/raw_angle
+      - /chassis/power
+      - /chassis/supercap/voltage
+      - /debug/sliding_value
+      - /gimbal/top_yaw/control_torque
+      - /gimbal/bottom_yaw/control_torque
+      - /gimbal/top_yaw/angle
+      - /gimbal/bottom_yaw/angle
+
+auto_aim_capturer:
+  ros__parameters:
+    # Hardware-synchronised capture requires the camera exposure signal wired to a C-board GPIO
+    # channel. Until that is connected, run in software-sync mode.
+    use_hardware_sync: false
+    # 采集帧率：标签测试 30fps 足够（原来 60fps 是为了自瞄；降低可省 CPU/USB 带宽）
+    framerate: 30.0
+
+# 把采集组件的内部相机帧转成 ROS sensor_msgs/Image，供 Foxglove 的 Image 面板显示。
+# 注意：tag_detect.py（标签识别）也从这个话题取图，标签瞄准的刷新率受 preview_fps 限制，
+# 因此这里用 30fps（原先 15fps 是为省 Foxglove 带宽）。若带宽/CPU 吃紧可调回 15，
+# 代价是标签瞄准的响应变慢；再高则上调 capturer 的 framerate（当前 60）。
+camera_preview:
+  ros__parameters:
+    input_topic: "/gimbal/auto_aim/camera_frame"
+    output_topic: "/camera/image_raw"
+    # 预览帧率与降采样倍数（1/2/4/8），30fps + 2 倍降采样（720x540）
+    preview_fps: 30.0
+    scale: 2
+
+# 视觉标签瞄准参数（rmcs::TagAimComponent）。
+# 工作链路：camera -> auto_aim_capturer -> camera_preview(/camera/image_raw)
+#          -> tag_detect.py(/tag_detect/markers) -> tag_aim(/tag_aim/*)
+#          -> gimbal_controller -> 云台把枪口 +x 对准标签。
+# 只在看到标签时才接管云台；tag_detect.py 未运行或视野内无标签时自动放手。
+tag_aim:
+  ros__parameters:
+    markers_topic: "/tag_detect/markers"
+    # 只瞄准指定 id 的标签；-1 = 自动选择视野内最近的标签
+    target_id: -1
+    # 有效距离（米，按 marker_size 算出的标签中心距离）
+    min_distance: 0.2
+    max_distance: 8.0
+    # 方向 EMA 平滑系数（0~1，越大越跟手、越小越稳）与死区（度）
+    smoothing: 0.35
+    deadband_deg: 0.3
+    # 收不到标签超过该时间（秒）就放开云台，回到手动控制
+    release_timeout: 0.3
+    # 是否发布 /tag_aim/marker（Foxglove 3D 里查看标签位置）
+    publish_marker: true
+    marker_topic: "/tag_aim/marker"
+    # tag_detect.py 发布标签位姿所用的光学系 frame
+    optical_frame: "camera"
+
+# 自瞄组件参数：manual_shoot / camera_translation / fire_control.* 为无默认值的必填项，
+# 缺失会在启动时报 ParameterNotDeclaredException。参数含义见
+# rmcs_ws/src/rmcs_auto_aim_v2/config/executor.yaml。
+# 标签测试：装甲板自瞄的组件已注释，下面这块参数也一并注释（恢复时一起取消注释即可）。
+    # auto_aim_component:
+    #   ros__parameters:
+    #     # 危险回退：red | blue，裁判系统 ID 缺席时强行绑定阵营，仅供调试
+    #     dangerous_fallback: "red"   # 无裁判系统时假装自己是红方 → 只识别蓝方装甲板
+    #     # 开火条件：true 需开火意图（左键/左拨杆 DOWN），false 只需自瞄允许
+    #     manual_shoot: false
+    #     # 能量机关模式
+    #     enable_rune: true
+    #     default_attack_rune: false
+    #     # 跟踪目标兵种白名单，FULL 表示全部
+    #     track_ids: [BLUE_INFANTRY, BLUE_SOLDIER, BLUE_ENGINEER, BLUE_SNIPER, BLUE_HERO, BLUE_DRONE, BLUE_RUNE]
+
+    #     # 相机在 PitchLink 下的平移外参 [x, y, z]，单位：米（仅平移）
+    #     camera_translation: [0.0, 0.0, 0.0]
+
+    #     fire_control:
+    #       bullet_speed: 15.0       # m/s
+    #       shoot_delay: 0.04        # s
+    #       offset_yaw: 0.0          # degree
+    #       offset_pitch: 0.0        # degree
+    #       attack_window: 120.0     # degree (total window)
+    #       degraded_angle_speed: 12.0
+    #       window_redundancy: 0.8
+    #       attack_preaim: true
+    #       window_hysteresis: 0.2
+    #       yaw_tolerance: 0.07      # m
+    #       pitch_tolerance: 0.04    # m
+    #       rune_idle_duration: 0.4  # s
+    #       rune_shoot_duration: 0.2 # s
+
+dual_sentry_hardware:
+  ros__parameters:
+    # TODO(hardware-migration): replace the placeholder serials with the real board serials
+    # before running on hardware; the SDK throws if no board matches.
+    board_serial_top_board: "D4-2EEA-E236-F8E4-62C8-9974-F3A5"
+    board_serial_bottom_board: "D4-7C74-3B6F-7B82-B341-E573-0470"
+    bottom_yaw_motor_zero_point: 4000
+    top_yaw_motor_zero_point: 2434
+    pitch_motor_zero_point: 34776 # 33524
+
+    imu_bias_x: 3
+    imu_bias_y: 0
+    imu_bias_z: 3
+
+chassis_controller:
+  ros__parameters:
+    translational_velocity_max: 30.0
+    angular_velocity_max: 4.0
+
+gimbal_controller:
+  ros__parameters:
+    shift_control_clamp: 0.0045
+
+    upper_limit: -0.35
+    lower_limit: 0.5
+
+    # TODO(hardware-migration): v2 had no yaw mechanical limit; confirm on the real robot.
+    yaw_upper_limit: 1000000.0
+    yaw_lower_limit: -1000000.0
+
+    joystick_left_bias_y: 0.0
+    joystick_left_bias_x: 0.0
+
+    depond_motors:
+      - /gimbal/pitch
+      - /gimbal/top_yaw
+      - /gimbal/bottom_yaw
+
+    # 视觉标签瞄准：false = 看到标签就自动接管云台（装车验证用）；
+    # true = 需要按住右键/右拨杆 UP 才接管（与装甲板自瞄一致，实弹/比赛时更安全）。
+    tag_aim_requires_remote: false
+
+dual_yaw_controller:
+  ros__parameters:
+    top_yaw_angle_kp: 15.0
+    top_yaw_angle_ki: 0.0
+    top_yaw_angle_kd: 0.0
+    top_yaw_velocity_kp: 2.0
+    top_yaw_velocity_ki: 0.01
+    top_yaw_velocity_kd: 0.0
+
+    bottom_yaw_smc_c: 10.0
+    bottom_yaw_smc_k: 1.5
+    bottom_yaw_smc_epsilon: 1.0
+    bottom_yaw_smc_phi: 2.0
+    bottom_yaw_inertia: 2.0
+
+    # TODO(hardware-migration): v2 value is in the old raw-current unit; re-tune in N*m.
+    bottom_yaw_max_torque: 16384.0
+
+omni_wheel_controller:
+  ros__parameters:
+    mass: 18.7
+    chassis_radius_x: 0.3
+    chassis_radius_y: 0.3
+    wheel_radius: 0.07
+    moment_of_inertia: 4.08
+
+    spinning_bias_adjust: false
+    spinning_bias_coefficient: -0.06
+
+pitch_angle_err_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/control_angle_error
+    control: /gimbal/pitch/control_velocity
+    kp: 8.0
+    ki: 0.001
+    kd: 1.0
+    integral_min: -5.0
+    integral_max: 5.0
+
+pitch_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/velocity_imu
+    setpoint: /gimbal/pitch/control_velocity
+    control: /gimbal/pitch/control_torque
+    kp: 2.5
+    ki: 0.05
+    kd: 45.0
+    integral_min: -25.0
+    integral_max: 25.0
+
+friction_wheel_controller:
+  ros__parameters:
+    friction_wheels:
+      - /gimbal/left_friction
+      - /gimbal/right_friction
+    friction_velocities:
+      - 600.0
+      - 600.0
+    friction_soft_start_stop_time: 1.0
+
+heat_controller:
+  ros__parameters:
+    heat_per_shot: 10000
+    reserved_heat: 20000
+
+bullet_feeder_controller:
+  ros__parameters:
+    bullets_per_feeder_turn: 8.0
+    shot_frequency: 10.0
+    safe_shot_frequency: 5.0
+    eject_frequency: 8.0
+    eject_time: 0.15
+    deep_eject_frequency: 15.0
+    deep_eject_time: 0.20
+    single_shot_max_stop_delay: 2.0
+
+left_friction_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/left_friction/velocity
+    setpoint: /gimbal/left_friction/control_velocity
+    control: /gimbal/left_friction/control_torque
+    kp: 0.003436926
+    ki: 0.0
+    kd: 0.0
+
+right_friction_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/right_friction/velocity
+    setpoint: /gimbal/right_friction/control_velocity
+    control: /gimbal/right_friction/control_torque
+    kp: 0.003436926
+    ki: 0.0
+    kd: 0.0
+
+bullet_feeder_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/bullet_feeder/velocity
+    setpoint: /gimbal/bullet_feeder/control_velocity
+    control: /gimbal/bullet_feeder/control_torque
+    kp: 5.0
+    ki: 0.0
+    kd: 50.0
+
+diagnosis:
+  ros__parameters:
+    motors:
+      - /gimbal/pitch
+      - /gimbal/top_yaw
+      - /gimbal/bottom_yaw
+      - /gimbal/left_friction
+      - /gimbal/right_friction
+      - /gimbal/bullet_feeder
+      - /chassis/left_front_wheel
+      - /chassis/right_front_wheel
+      - /chassis/left_back_wheel
+      - /chassis/right_back_wheel
+
+    enable_motor_check: true
+    enable_supercap_check: true

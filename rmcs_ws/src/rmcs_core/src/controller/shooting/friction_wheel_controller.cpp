@@ -42,28 +42,40 @@ public:
             throw std::runtime_error(
                 "Empty array error: 'friction_wheels' and 'friction_velocities' cannot be empty!");
 
-        friction_count_ = friction_wheels.size();
+        friction_count_ = friction_wheels.size();          //2
         friction_working_velocities_ = std::make_unique<double[]>(friction_count_);
+        //只是`[600.0, 600.0]` 这两个数字， 与信号系统无关 ，也没有接口，只是把 yaml 里的配置复制一份到内存里
         friction_velocities_ = std::make_unique<InputInterface<double>[]>(friction_count_);
+        //它不是数字，而是一个 订阅接口
         friction_working_velocity_outputs_ =
             std::make_unique<OutputInterface<double>[]>(friction_count_);
+        //它是“对外广播‘我的额定转速是 600’的接口”
         friction_control_velocities_ = std::make_unique<OutputInterface<double>[]>(friction_count_);
+        //它是“告诉 PID 我想要转多快”的接口
         for (size_t i = 0; i < friction_count_; i++) {
             friction_working_velocities_[i] = friction_working_velocities[i];
+            //将成员变量变成局部变量
             register_input(friction_wheels[i] + "/velocity", friction_velocities_[i]);
+            //实测转速
             register_output(
                 friction_wheels[i] + "/working_velocity", friction_working_velocity_outputs_[i],
                 friction_working_velocities_[i]);
+            //`register_output(名字, 牌子, 数字)` 的意思就是： 把数字写到牌子上，再给牌子挂个对外名字 。
             register_output(
                 friction_wheels[i] + "/control_velocity", friction_control_velocities_[i], nan_);
+            //这行代码登记的是“ 摩擦轮目标转速 ”这条控制信号
         }
 
         friction_soft_start_stop_step_ =
             (1 / 1000.0) / get_parameter("friction_soft_start_stop_time").as_double();
+        //`friction_soft_start_stop_step_ = 0.001` 的意思是： 每 1 毫秒，把“油门”往下踩 0.1%，1000 次之后踩到底。
+        //每周期增量 = 一个周期的时间 ÷ 走完全程的总时间
+        //每个控制周期（1 毫秒）增加的百分比数值
 
         register_output("/gimbal/friction_ready", friction_ready_, false);
         register_output("/gimbal/friction_jammed", friction_jammed_, false);
         register_output("/gimbal/bullet_fired", bullet_fired_, false);
+        //`bullet_fired_` 表示这一毫秒是否检测到打出了一发弹
     }
 
     void update() override {
@@ -86,8 +98,8 @@ public:
                 friction_enabled_ = !friction_enabled_;
             }
 
-            update_friction_velocities();
-            update_friction_status();
+            update_friction_velocities();           //软启动百分比 ±0.001，乘 600 得到目标转速
+            update_friction_status();               //判断 ready / jammed / fired
             if (*friction_jammed_)
                 RCLCPP_INFO(logger_, "Friction Jammed!");
             if (*bullet_fired_)
@@ -101,11 +113,12 @@ public:
 
 private:
     void reset_all_controls() {
-        friction_enabled_ = false;
+        friction_enabled_ = false;       //把摩擦轮的总开关关掉
 
         last_primary_friction_velocity_ = nan_;
         primary_friction_velocity_decrease_integral_ = 0;
-
+        //掉速积分（累加掉速量）清零。这个值就是用来判断“转速掉了足够多 = 有弹丸通过”的累计量
+        
         friction_soft_start_stop_percentage_ = nan_;
 
         for (size_t i = 0; i < friction_count_; i++)

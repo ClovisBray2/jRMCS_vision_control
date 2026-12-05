@@ -59,7 +59,11 @@ build-rmcs-cross --target-arch arm64 --packages-up-to rmcs_executor
 并且默认启用：
 
 - `--merge-install`
-- 不使用 `--symlink-install`
+- 使用 `--symlink-install`（`install-cross-<arch>` 中的文件是指向 `build-cross-<arch>` 的符号链接）
+
+> 注意：`--symlink-install` 使得 install 目录内的可执行文件/资源为符号链接。若把
+> `install-cross-<arch>` 直接拷贝或打包（而不是让 `sync-remote`/unison 解引用同步），会
+> 得到指向 build 目录的悬空链接；跨机部署请使用 `.script/sync-remote` 或显式解引用。
 
 ## 5. 本地快速自检
 
@@ -72,7 +76,7 @@ readelf -h rmcs_ws/install-cross-arm64/lib/librmcs_core.so
 
 若目标为 `amd64`，将上述 `arm64/aarch64-linux-gnu` 替换为 `amd64/x86_64-linux-gnu`。
 
-本地自检故意覆盖到 `rmcs_core`，用于在推送前尽早暴露 workspace 级联依赖和交叉工具链问题；CI 只保留 `rmcs_executor` 最小 smoke，避免高频业务改动阻塞镜像推送。
+本地自检与 CI 最小 smoke 均覆盖到 `rmcs_core`，用于在推送前尽早暴露 workspace 级联依赖和交叉工具链问题。
 
 ## 6. CI 维护约定
 
@@ -83,5 +87,5 @@ readelf -h rmcs_ws/install-cross-arm64/lib/librmcs_core.so
 - `latest-full` 在每个架构 runner 上执行最小 smoke：
   - sysroot 目录存在
   - cross 编译器可执行
-  - `build-rmcs-cross --target-arch <opposite> --packages-up-to rmcs_executor` 可完成构建
-  - `readelf -h` 校验 `librmcs_executor.so` 架构
+  - `build-rmcs-cross --target-arch <opposite> --packages-up-to rmcs_core` 可完成构建
+  - `readelf -h` 校验 `librmcs_core.so` 架构

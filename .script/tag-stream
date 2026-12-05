@@ -1,0 +1,22 @@
+#!/bin/bash
+# 把图像话题推成 RTP（宿主机 ffplay 观看）。用法: tag-stream [port] [image_topic]
+#
+# 端口约定（同一个容器里同一时刻只能有一路占同一个 UDP 端口）：
+#   5000  自瞄组件（rmcs_auto_aim_v2）自己的可视化流：识别装甲板的画面
+#         —— dual-sentry 配置加载了 auto_aim_component，所以 5000 默认被它占用
+#   5001  标签识别画面（tag_detect.py 的 /tag_detect/annotated）
+#   5002  复写纸统计标注画面（tag_impact_stats.py 的 /tag_impact/annotated）
+#
+# 用法示例：
+#   tag-stream                          # 5000 + /tag_detect/annotated（tag-test 配置下 5000 空闲）
+#   tag-stream 5001                     # dual-sentry 下看标签识别画面（推荐）
+#   tag-stream 5002 /tag_impact/annotated   # 看复写纸印记统计（均值十字/1σ 椭圆）
+#
+# 宿主机观看（SDP 里的端口要和这里一致，见 foxglove/*.sdp）：
+#   ffplay -x 1280 -y 720 -fflags nobuffer -flags low_delay -framedrop \
+#     -protocol_whitelist file,udp,rtp -i <仓库>/foxglove/tag_detect.sdp
+source ~/env_setup.bash
+PORT="${1:-5000}"
+IMAGE_TOPIC="${2:-/tag_detect/annotated}"
+exec python3 "${RMCS_PATH:-/workspaces/RMCS}/rmcs_ws/src/rmcs_camera_preview/scripts/stream_camera.py" \
+    --ros-args -p image_topic:="${IMAGE_TOPIC}" -p fps:=30 -p scale:=1 -p port:="${PORT}"

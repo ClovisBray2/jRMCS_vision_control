@@ -33,14 +33,17 @@ class Executor final : public rclcpp::Node {
 public:
     explicit Executor(
         const std::string& node_name, rclcpp::executors::SingleThreadedExecutor& rcl_executor)
+        //rclcpp::Node 的构造函数运行
         : Node{
+              //节点名字确定，先决定"去 yaml 里读哪一段"
               node_name,
+              //打开"自动从 yaml 声明参数"开关，开关决定"读到的参数要不要自动声明"
               rclcpp::NodeOptions().automatically_declare_parameters_from_overrides(true)}
         , rcl_executor_(rcl_executor) {
-        Component::initializing_component_name = "predefined_msg_provider";
-        predefined_msg_provider_ = std::make_shared<PredefinedMsgProvider>();
-        add_component(predefined_msg_provider_);
-    }
+        Component::initializing_component_name = "predefined_msg_provider";       // 挂牌
+        predefined_msg_provider_ = std::make_shared<PredefinedMsgProvider>();     // 造一个新组件
+        add_component(predefined_msg_provider_);                       // 编入名册
+    }//给执行器加一个时间参数 招一个时间组件进`component_list_`
     ~Executor() override {
         disable_event_outputs();
         wait_event_outputs_idle();
@@ -57,6 +60,7 @@ public:
     }
 
     void start() {
+        //配对信号 + 排好顺序拓扑排序出`updating_order_`
         init();
 
         for (auto& component : component_list_)
@@ -67,6 +71,7 @@ public:
             throw std::runtime_error{"Unable to get parameter update_rate<double>"};
         if (!std::isfinite(update_rate) || update_rate <= 0.0)
             throw std::runtime_error{"Parameter update_rate must be finite and positive"};
+      //计算周期
         const auto period =
             std::chrono::nanoseconds(static_cast<long>(std::round(1'000'000'000.0 / update_rate)));
         if (period.count() <= 0)
@@ -74,8 +79,11 @@ public:
                 "Parameter update_rate is too large to produce a valid period"};
         predefined_msg_provider_->set_update_rate(update_rate);
 
+        //默认走普通线程，因为yaml文件中没有描述
         std::string thread_config_spec;
+        //读到的就是`""` ，走默认行为
         get_parameter_or<std::string>("thread_config", thread_config_spec, "");
+        //将thread_config_spec 去掉首尾空格,按 ';' 分割，按 '=' 解析,最后检查值是否合法
         auto thread_config = rmcs_utility::ThreadConfig{thread_config_spec, "update"};
 
         enable_event_outputs();

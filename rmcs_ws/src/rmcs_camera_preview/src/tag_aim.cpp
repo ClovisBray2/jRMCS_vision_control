@@ -1,0 +1,284 @@
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <mutex>
+#include <numbers>
+#include <optional>
+#include <string>
+
+#include <eigen3/Eigen/Geometry>
+#include <fast_tf/fast_tf.hpp>
+#include <rclcpp/logging.hpp>
+#include <rclcpp/node.hpp>
+#include <rclcpp/node_options.hpp>
+#include <rclcpp/publisher.hpp>
+#include <rclcpp/qos.hpp>
+#include <rclcpp/subscription.hpp>
+#include <rmcs_description/tf_description.hpp>
+#include <rmcs_executor/component.hpp>
+#include <visualization_msgs/msg/marker.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
+
+namespace rmcs {
+
+/// 视觉标签（ArUco）瞄准组件。
+///
+/// 与 `scripts/tag_detect.py` 配合使用，不依赖自瞄的装甲板识别与火控链路：
+///   tag_detect.py 在相机光学系（默认为 "camera"）里发布标签位姿
+///     -> /tag_detect/markers   visualization_msgs/MarkerArray（Marker.CUBE，ns="tag"）
+///   本组件订阅该话题，用 `/tf` 把标签中心换算到 odom_imu（与自瞄同一世界系），
+///   再发布：
+///     /tag_aim/should_control     bool                     看到标签时置 true
+///     /tag_aim/control_direction  Eigen::Vector3d(odom_imu) 从枪口指向标签的单位方向
+///   由 rmcs_core 的 SimpleGimbalController 消费，使云台 pitch_link 的 +x（= 枪口方向）
+///   对准标签。**不做火控**：不预测、不算弹道、不发弹。
+///
+/// 另外把标签在 odom_imu 下的位置发布成 MarkerArray（默认 /tag_aim/marker）方便在
+/// Foxglove 3D 面板里核对瞄准结果。
+///
+/// 参数（由 bringup 配置的 `tag_aim:` 参数块提供）：
+///   markers_topic    默认 /tag_detect/markers
+///   target_id        只瞄准指定 id 的标签，<0 表示自动选择最近的标签
+///   min_distance     有效距离下限（米），默认 0.2
+///   max_distance     有效距离上限（米），默认 8.0
+///   smoothing        方向 EMA 平滑系数 0~1，1 表示不平滑，默认 0.35
+///   deadband_deg     死区（度），与上次发布方向夹角小于该死区时保持不动，默认 0.3
+///   release_timeout  多秒收不到标签就放开云台，默认 0.3
+///   publish_marker   是否发布 /tag_aim/marker，默认 true
+///   marker_topic     可视化 MarkerArray 话题，默认 /tag_aim/marker
+///   optical_frame    标签位姿所在的光学系 frame 名，仅用于告警提示，默认 "camera"
+class TagAimComponent final
+    : public rmcs_executor::Component
+    , public rclcpp::Node {
+public:
+    TagAimComponent()
+        : Node{
+              get_component_name(),
+              rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true)} {
+        markers_topic_ =
+            get_parameter_or<std::string>("markers_topic", "/tag_detect/markers");
+        target_id_ = get_parameter_or<std::int64_t>("target_id", -1);
+        min_distance_ = get_parameter_or<double>("min_distance", 0.2);
+        max_distance_ = get_parameter_or<double>("max_distance", 8.0);
+        smoothing_ = std::clamp(get_parameter_or<double>("smoothing", 0.35), 0.01, 1.0);
+        deadband_rad_ = std::max(get_parameter_or<double>("deadband_deg", 0.3), 0.0)
+                      * std::numbers::pi / 180.0;
+        release_timeout_ = std::chrono::duration<double>{
+            std::max(get_parameter_or<double>("release_timeout", 0.3), 0.0)
+        };
+        publish_marker_ = get_parameter_or<bool>("publish_marker", true);
+        marker_topic_ = get_parameter_or<std::string>("marker_topic", "/tag_aim/marker");
+        optical_frame_ = get_parameter_or<std::string>("optical_frame", "camera");
+
+        register_input("/tf", tf_);
+        register_output("/tag_aim/should_control", should_control_, false);
+        register_output(
+            "/tag_aim/control_direction", control_direction_, Eigen::Vector3d::UnitX());
+
+        if (publish_marker_) {
+            marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
+                marker_topic_, rclcpp::QoS{ 1 });
+        }
+
+        marker_subscription_ = create_subscription<visualization_msgs::msg::MarkerArray>(
+            markers_topic_, rclcpp::QoS{ 1 },
+            [this](visualization_msgs::msg::MarkerArray::UniquePtr msg) {
+                on_markers(*msg);
+            });
+
+        RCLCPP_INFO(
+            get_logger(), "TagAim: '%s' -> /tag_aim/{should_control,control_direction}",
+            markers_topic_.c_str());
+    }
+
+    void update() override {
+        std::optional<Target> target;
+        {
+            std::lock_guard lock{ mutex_ };
+            target = target_;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (!target || now - target->timestamp > release_timeout_) {
+            *should_control_ = false;
+            has_last_direction_ = false;
+            has_published_ = false;
+            return;
+        }
+
+        if (!tf_.ready()) {
+            // 没有 /tf（未接硬件板卡）时无法把相机方向换到 odom_imu，保持放手。
+            *should_control_ = false;
+            has_last_direction_ = false;
+            has_published_ = false;
+            return;
+        }
+
+        // 标签中心在相机光学系下的位置 -> camera_link（pitch_link 的相机外参帧）
+        // 光学系: x 右, y 下, z 前；camera_link: x 前, y 左, z 上。
+        static const Eigen::Matrix3d kOpticalToCameraLink =
+            (Eigen::Matrix3d() << 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0).finished();
+        const Eigen::Vector3d p_camera_link = kOpticalToCameraLink * target->position_optical;
+
+        // 世界系（odom_imu）下：枪口指向标签的方向 = 标签位置 - 枪口原点位置。
+        // 用枪口而不是相机原点，消除相机相对枪口 / pitch 轴的安装平移带来的固定偏角。
+        using namespace rmcs_description;
+        const auto p_target_odom =
+            fast_tf::cast<OdomImu>(CameraLink::Position{ p_camera_link }, *tf_);
+        const auto p_muzzle_odom =
+            fast_tf::cast<OdomImu>(MuzzleLink::Position{ Eigen::Vector3d::Zero() }, *tf_);
+
+        Eigen::Vector3d direction = *p_target_odom - *p_muzzle_odom;
+        const double norm = direction.norm();
+        if (!std::isfinite(norm) || norm < 1e-6) {
+            *should_control_ = false;
+            return;
+        }
+        direction /= norm;
+
+        // 一阶 EMA 平滑，抑制检测抖动导致云台轻微抖动。
+        if (has_last_direction_) {
+            direction = (smoothing_ * direction + (1.0 - smoothing_) * last_direction_).normalized();
+        }
+        last_direction_ = direction;
+        has_last_direction_ = true;
+
+        // 死区：与上次发布方向的夹角很小时保持上次方向，避免云台在图像中心附近来回蹭。
+        const auto published_angle =
+            std::acos(std::clamp(last_published_.dot(direction), -1.0, 1.0));
+        if (has_published_ && published_angle < deadband_rad_) {
+            *control_direction_ = last_published_;
+        } else {
+            last_published_ = direction;
+            has_published_ = true;
+            *control_direction_ = direction;
+        }
+        *should_control_ = true;
+
+        if (marker_pub_ && now - last_marker_time_ >= std::chrono::milliseconds{ 100 }) {
+            last_marker_time_ = now;
+            publish_marker(*p_target_odom, target->distance);
+        }
+    }
+
+private:
+    struct Target {
+        Eigen::Vector3d position_optical{ Eigen::Vector3d::Zero() };
+        double distance = 0.0;
+        std::chrono::steady_clock::time_point timestamp{};
+    };
+
+    void on_markers(const visualization_msgs::msg::MarkerArray& msg) {
+        std::optional<Target> best;
+        for (const auto& marker : msg.markers) {
+            if (marker.ns != "tag" || marker.type != visualization_msgs::msg::Marker::CUBE)
+                continue;
+            if (target_id_ >= 0 && marker.id != target_id_)
+                continue;
+
+            const Eigen::Vector3d position{
+                marker.pose.position.x, marker.pose.position.y, marker.pose.position.z };
+            const double distance = position.norm();
+            if (!std::isfinite(distance) || distance < min_distance_ || distance > max_distance_)
+                continue;
+
+            if (marker.header.frame_id != optical_frame_ && !optical_frame_warned_) {
+                optical_frame_warned_ = true;
+                RCLCPP_WARN(
+                    get_logger(),
+                    "Tag marker frame is '%s', expected the camera optical frame '%s'; "
+                    "direction may be wrong.",
+                    marker.header.frame_id.c_str(), optical_frame_.c_str());
+            }
+
+            if (!best || distance < best->distance) {
+                best = Target{ position, distance, std::chrono::steady_clock::now() };
+            }
+        }
+
+        std::lock_guard lock{ mutex_ };
+        target_ = best;
+    }
+
+    void publish_marker(const Eigen::Vector3d& position, double distance) {
+        visualization_msgs::msg::MarkerArray array;
+
+        visualization_msgs::msg::Marker sphere;
+        sphere.header.frame_id = "odom_imu";
+        sphere.header.stamp = now();
+        sphere.ns = "tag_aim";
+        sphere.id = 0;
+        sphere.type = visualization_msgs::msg::Marker::SPHERE;
+        sphere.action = visualization_msgs::msg::Marker::ADD;
+        sphere.pose.position.x = position.x();
+        sphere.pose.position.y = position.y();
+        sphere.pose.position.z = position.z();
+        sphere.pose.orientation.w = 1.0;
+        sphere.scale.x = 0.02;
+        sphere.scale.y = 0.02;
+        sphere.scale.z = 0.02;
+        sphere.color.r = 1.0F;
+        sphere.color.g = 0.2F;
+        sphere.color.b = 0.2F;
+        sphere.color.a = 0.9F;
+        array.markers.push_back(sphere);
+
+        visualization_msgs::msg::Marker text;
+        text.header = sphere.header;
+        text.ns = "tag_aim";
+        text.id = 1;
+        text.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+        text.action = visualization_msgs::msg::Marker::ADD;
+        text.pose.position.x = position.x();
+        text.pose.position.y = position.y();
+        text.pose.position.z = position.z() + 0.04;
+        text.pose.orientation.w = 1.0;
+        text.scale.z = 0.05;
+        text.color.r = 1.0F;
+        text.color.g = 1.0F;
+        text.color.b = 1.0F;
+        text.color.a = 1.0F;
+        char buffer[64];
+        std::snprintf(buffer, sizeof(buffer), "tag %.2fm", distance);
+        text.text = buffer;
+        array.markers.push_back(text);
+
+        marker_pub_->publish(array);
+    }
+
+    std::string markers_topic_;
+    std::int64_t target_id_ = -1;
+    double min_distance_ = 0.2;
+    double max_distance_ = 8.0;
+    double smoothing_ = 0.35;
+    double deadband_rad_ = 0.3 * std::numbers::pi / 180.0;
+    std::chrono::duration<double> release_timeout_ { 0.3 };
+    bool publish_marker_ = true;
+    std::string marker_topic_ = "/tag_aim/marker";
+    std::string optical_frame_ = "camera";
+    bool optical_frame_warned_ = false;
+
+    rmcs_executor::Component::InputInterface<rmcs_description::Tf> tf_;
+    rmcs_executor::Component::OutputInterface<bool> should_control_;
+    rmcs_executor::Component::OutputInterface<Eigen::Vector3d> control_direction_;
+
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+    rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr marker_subscription_;
+
+    std::mutex mutex_;
+    std::optional<Target> target_;
+
+    bool has_last_direction_ = false;
+    Eigen::Vector3d last_direction_{ Eigen::Vector3d::UnitX() };
+    bool has_published_ = false;
+    Eigen::Vector3d last_published_{ Eigen::Vector3d::UnitX() };
+    std::chrono::steady_clock::time_point last_marker_time_{};
+};
+
+} // namespace rmcs
+
+#include <pluginlib/class_list_macros.hpp>
+
+PLUGINLIB_EXPORT_CLASS(rmcs::TagAimComponent, rmcs_executor::Component)

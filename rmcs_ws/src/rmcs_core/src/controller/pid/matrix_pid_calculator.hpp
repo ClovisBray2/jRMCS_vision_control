@@ -11,8 +11,12 @@ namespace rmcs_core::controller::pid {
 
 template <size_t n, bool use_matrix_gain = false>
 class MatrixPidCalculator {
-    using Vector = Eigen::Vector<double, n>;
+    using Vector = Eigen::Vector<double, n>;    //一个长度为 n、每个元素是 double 的列向量
     using Gain = std::conditional<use_matrix_gain, Eigen::Matrix<double, n, n>, double>::type;
+    //std::conditional<true,  A, B>   →   结果是 A
+    //std::conditional<false, A, B>   →   结果是 B
+    //`std::conditional<...>` 本身不是一个类型 ，它是一个“ 装着类型的盒子 ”。要取出盒子里的东西，必须写`::type`
+    //`Eigen::Matrix<double, n, n>` = n 行 n 列的方阵
 
 public:
     MatrixPidCalculator(Gain kp, Gain ki, Gain kd)

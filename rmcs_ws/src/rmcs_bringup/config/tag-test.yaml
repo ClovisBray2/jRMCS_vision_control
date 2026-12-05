@@ -1,0 +1,23 @@
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      # 只做相机采集 + ROS 图像输出，不跑自瞄检测（省 CPU、降延迟）
+      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      - rmcs::CameraPreviewComponent -> camera_preview
+
+auto_aim_capturer:
+  ros__parameters:
+    use_hardware_sync: false
+    imu_snapshot_topic: ""
+    frame_topic: "/gimbal/auto_aim/camera_frame"
+    framerate: 60.0
+
+camera_preview:
+  ros__parameters:
+    input_topic: "/gimbal/auto_aim/camera_frame"
+    output_topic: "/camera/image_raw"
+    # 直播预览：720x540 @ 30fps（比全分辨率 4.6MB/帧 轻得多，帧率更稳、延迟更低）
+    # 标签识别用 720p 也够用；需要更高分辨率时改 scale: 1
+    preview_fps: 30.0
+    scale: 2

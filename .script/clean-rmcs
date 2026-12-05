@@ -15,11 +15,7 @@ rm -rf -- \
 rm -rf -- \
     "${RMCS_PATH}/rmcs_ws/build-cross-arm64" \
     "${RMCS_PATH}/rmcs_ws/install-cross-arm64" \
-    "${RMCS_PATH}/rmcs_ws/log-cross-arm64" 
+    "${RMCS_PATH}/rmcs_ws/log-cross-arm64"
 
-rm -rf -- \
-    "${RMCS_PATH}/rmcs_ws/build-cross-amd64" \
-    "${RMCS_PATH}/rmcs_ws/install-cross-amd64" \
-    "${RMCS_PATH}/rmcs_ws/log-cross-amd64" 
-
-rm "${RMCS_PATH}/rmcs_ws/compile_commands.json"
+# Root symlink managed by switch-compile-commands; the build directory is gone.
+rm -f -- "${RMCS_PATH}/rmcs_ws/compile_commands.json"

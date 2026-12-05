@@ -1,0 +1,48 @@
+#!/bin/bash
+# 视觉标签（ArUco）识别。用法: tag-detect [marker_size] [compressed_fps] [max_rate]
+#
+# marker_size = 标签黑色外框的【实测边长】（米）。
+#   - 手机屏幕显示 4cm 标签 → 0.04（默认值）
+#   - A4 纸 100% 打印的标签 → 黑边 12cm → 0.12
+#   注意：测距误差倍数 = marker_size / 黑边实际尺寸。填错就是固定倍数偏差，
+#         比如黑边 4cm 却传 0.12，读数会正好放大 3 倍。
+#
+# compressed_fps = Foxglove 里看的 JPEG 压缩图帧率（默认 15，可调到 20~30 更跟手）
+# max_rate       = 识别处理帧率上限（默认 30；相机/CPU 强时可调 60）
+#
+# 例：
+#   tag-detect 0.12              # 12cm 标签，压缩图 15fps，识别 30Hz
+#   tag-detect 0.12 25 60        # 压缩图 25fps，识别 60Hz
+#
+# 提示：帧率上不去多半是 CPU 被装甲板自瞄（AutoAimComponent 的 OpenVINO 推理）占满，
+# 标签测试请用 `set-robot dual-sentry-tag-test && launch-rmcs`（该配置不加载装甲板自瞄）。
+# 详见 rmcs_ws/src/rmcs_camera_preview/README.md。
+source ~/env_setup.bash
+MARKER_SIZE="${1:-0.04}"
+COMPRESSED_FPS="${2:-15}"
+MAX_RATE="${3:-30}"
+# rclpy 参数类型是强校验的：double 参数必须带小数点（15 -> 15.0），用 awk 统一格式化
+COMPRESSED_FPS=$(awk "BEGIN{printf \"%.1f\", ${COMPRESSED_FPS}}" 2>/dev/null || echo "15.0")
+MAX_RATE=$(awk "BEGIN{printf \"%.1f\", ${MAX_RATE}}" 2>/dev/null || echo "30.0")
+
+# 同一个系统里跑两个 tag_detect 会同时往 /tag_detect/annotated 发布，
+# 画面上的距离会在几倍之间来回跳，非常难排查，这里直接拦住。
+others=$(pgrep -f "[t]ag_detect\.py" 2>/dev/null | grep -v "^$$\$" || true)
+if [ -n "$others" ]; then
+    echo "错误：已有 tag_detect 实例在运行："
+    for p in $others; do
+        echo "  PID $p  $(tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -o 'marker_size:=[0-9.]*' || true)"
+    done
+    echo
+    echo "两个实例会同时向 /tag_detect/annotated 发布，导致读数倍数乱跳。"
+    echo "先执行 camera-free（会一并结束它们），再重新启动一个实例。"
+    exit 1
+fi
+
+echo "tag_detect 启动：marker_size=${MARKER_SIZE} m（标签黑色外框实测边长），压缩图 ${COMPRESSED_FPS}fps，识别 ${MAX_RATE}Hz"
+# -X faulthandler：万一底层 OpenCV/cv2 再出现段错误，会先打印出错的 Python 行，
+# 便于定位（正常运行时没有额外影响）。
+exec python3 -X faulthandler \
+    "${RMCS_PATH:-/workspaces/RMCS}/rmcs_ws/src/rmcs_camera_preview/scripts/tag_detect.py" \
+    --ros-args -p marker_size:="${MARKER_SIZE}" -p compressed_fps:="${COMPRESSED_FPS}" \
+    -p max_rate:="${MAX_RATE}"

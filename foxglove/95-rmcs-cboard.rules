@@ -1,0 +1,6 @@
+# RMCS C 板（RMCS Agent）USB 权限规则
+# 安装到宿主机：
+#   sudo cp 95-rmcs-cboard.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# 装好后拔插一次板卡，确认 /dev/bus/usb/<bus>/<dev> 权限为 crw-rw-rw-。
+SUBSYSTEM=="usb", ATTR{idVendor}=="0d00", ATTR{idProduct}=="d401", MODE="0666", GROUP="plugdev", TAG+="uaccess"
