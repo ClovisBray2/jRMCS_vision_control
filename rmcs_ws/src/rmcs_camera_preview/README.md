@@ -265,6 +265,50 @@ tag-impact 标签照片.jpg --marker-size 0.12 --json impact.json --csv impact.c
 > 方差用的是无偏估计（除以 n-1）。`mean_mm` 与 `cov_mm2` 可直接用于评估「瞄准中心偏多少 + 散布多大」，
 > 例如均值 = (+3.2, -1.8) mm 说明系统性地偏右下，标准差 8 mm 说明完全可以选择更密的靶形/提高射击距离。
 
+### 2.1.1 tag-test 配置下自动输出均值/方差
+
+用标签测试配置启动时（`tag-test`、`dual-sentry-tag-test`、`dual-infantry-tag-test`），
+`rmcs_bringup/launch/rmcs.launch.py` 会**自动附带启动** `tag_impact_stats.py`，
+终端直接滚动打印实时统计（画面里有 ArUco 标签时才有输出）：
+
+```
+hits=3 mean=(+3.5,+9.9)mm std=(19.3,18.0)mm var=(371,325)mm^2 ellipse=(23.1,12.8)mm@+139deg
+```
+
+同时发布 `/tag_impact/annotated`、`/tag_impact/annotated/compressed`、`/tag_impact/stats`
+（Foxglove 里 Image 面板选压缩话题、Raw Messages 面板选 stats 即可）。
+
+> 注意：**检测到标签（或点迹）时**压缩话题发的是俯视图（印记/均值/椭圆）；**没有可用统计时**
+> 保持输出**原相机画面**（降采样、正常比例），终端每 2 秒提示一次（`no tag / paper found`、
+> `no dots detected`），这样 Image 面板不会一直显示“正在等待图像消息”，方便先把相机对准标签。
+
+可用环境变量调整：
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `TAG_IMPACT_MARKER` | `0.12` | 标签黑边实测边长（米） |
+| `TAG_IMPACT_TOPIC` | `/camera/image_raw` | 统计用图像话题 |
+| `TAG_IMPACT_PRINT_EVERY` | `30` | 每 N 帧打印一行 |
+| `TAG_TEST_DISABLE_IMPACT` | 未设 | 设为 `1` 可关闭自动统计节点 |
+
+### 2.1.2 点迹模式（画面里没有 ArUco 图案）
+
+只拍到了纸面（例如标签背面）上的复写纸点迹、没有 ArUco 图案时，用 `--dots-only`：
+程序改用**纸面四角**建立坐标系（默认 A4 210×297mm，原点=纸面中心；标签居中打印时即标签中心），
+再检测深色点迹并统计均值/方差。
+
+```bash
+tag-impact 背面照片.jpg --dots-only
+tag-impact 背面照片.jpg --dots-only --paper-corners "x1 y1 x2 y2 x3 y3 x4 y4"  # 手动给四角
+tag-impact-live --dots-only        # 相机实时
+```
+
+- 实时模式**不加** `--dots-only` 时，若识别不到 ArUco 标签会自动尝试纸面点迹模式（终端打印 `[纸面点迹]`）；
+- 要求整张纸入镜、背景与纸面有对比；
+- 纸面横/竖放由 `--paper-orientation auto`（默认）按照片自动判断，不会把画面拉成细长；
+  纸不是 A4 时用 `--paper-width-mm/--paper-height-mm` 改成实际尺寸；
+- 没检测到点迹时，Image 面板保持输出原相机画面（正常比例、降采样），方便对准/补拍。
+
 ### 2.2 参数要点
 
 | 参数 | 说明 |
