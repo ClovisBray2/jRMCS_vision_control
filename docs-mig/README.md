@@ -213,6 +213,8 @@ docs-mig/
 | `rmcs_ws/src/rmcs_camera_preview/scripts/tag_detect.py` | 改 | 增加 JPEG 压缩图输出（`/tag_detect/annotated/compressed`，Foxglove 低带宽查看）；图像订阅改 BEST_EFFORT；新增新旧 OpenCV ArUco API 兼容层（宿主/容器版本都能跑） |
 | `rmcs_ws/src/rmcs_camera_preview/scripts/image_compress.py` | **新增** | 通用原始图像 -> JPEG 压缩图转码节点（`foxglove-image` 封装），给 Foxglove Image 面板低延迟查看 `/camera/image_raw`、`/autoaim/annotated_image` 等 |
 | `rmcs_ws/src/rmcs_camera_preview/README.md` | **新增** | 相机装车后的标签瞄准、复写纸统计使用说明 |
+| `docs/zh-cn/新手入门-阅读与操作手册.md` | **新增** | 面向零基础队友的完整阅读/操作手册（概念、目录地图、阅读顺序、构建运行、脚本速查、排障） |
+| `docs/zh-cn/复写纸统计-终端输出均值方差.md` | **新增** | 复写纸印记统计工具的终端输出使用说明（文件/实时/ROS 话题三种方式、字段解释、排障） |
 | `rmcs_ws/src/rmcs_core/src/controller/gimbal/simple_gimbal_controller.cpp` | 改 | 新增可选输入 `/tag_aim/should_control`、`/tag_aim/control_direction`，标签瞄准优先于装甲板自瞄；新增参数 `tag_aim_requires_remote`（默认 false） |
 | `rmcs_ws/src/rmcs_bringup/config/dual-sentry.yaml` | 改 | 新增 `rmcs::TagAimComponent -> tag_aim` 与 `tag_aim:` 参数块；`camera_preview.preview_fps` 15→30（标签瞄准刷新率）；`gimbal_controller.tag_aim_requires_remote: false` |
 | `.script/tag-aim` | **新增** | 车上启动标签识别（提示 rmcs_executor 是否在跑） |
