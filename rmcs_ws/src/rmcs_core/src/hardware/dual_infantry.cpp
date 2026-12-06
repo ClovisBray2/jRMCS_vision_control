@@ -23,12 +23,15 @@
 #include <rmcs_msgs/imu_snapshot.hpp>
 #include <rmcs_msgs/serial_interface.hpp>
 #include <rmcs_utility/ring_buffer.hpp>
+#include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/float64.hpp>
 #include <std_msgs/msg/int32.hpp>
 
 #include "filter/low_pass_filter.hpp"
 #include "hardware/device/bmi088_ekf.hpp"
 #include "hardware/device/board_clock_lifter.hpp"
 #include "hardware/device/can_packet.hpp"
+#include "hardware/device/debug_remote.hpp"
 #include "hardware/device/dji_motor.hpp"
 #include "hardware/device/dm_motor.hpp"
 #include "hardware/device/dr16.hpp"
@@ -61,6 +64,44 @@ public:
             });
 
         remote_control_ = std::make_unique<device::RemoteControl>(*this);
+
+        // ===== 调试用虚拟遥控：无遥控器时由 ROS 话题驱动（上赛场前把 debug_remote_enable 设回 false）=====
+        if (get_parameter_or("debug_remote_enable", false)) {
+            debug_remote_ = std::make_unique<device::DebugRemote>();
+            remote_control_->register_debug_remote(debug_remote_.get());
+
+            debug_friction_subscription_ = create_subscription<std_msgs::msg::Bool>(
+                "/debug/remote/friction", rclcpp::QoS{1}.best_effort(),
+                [this](std_msgs::msg::Bool::SharedPtr msg) {
+                    debug_remote_->set_friction(msg->data);
+                });
+            debug_attack_subscription_ = create_subscription<std_msgs::msg::Bool>(
+                "/debug/remote/attack", rclcpp::QoS{1}.best_effort(),
+                [this](std_msgs::msg::Bool::SharedPtr msg) {
+                    debug_remote_->set_attack(msg->data);
+                });
+            debug_stop_subscription_ = create_subscription<std_msgs::msg::Bool>(
+                "/debug/remote/stop", rclcpp::QoS{1}.best_effort(),
+                [this](std_msgs::msg::Bool::SharedPtr msg) {
+                    debug_remote_->set_stop(msg->data);
+                });
+            debug_track_subscription_ = create_subscription<std_msgs::msg::Bool>(
+                "/debug/remote/track", rclcpp::QoS{1}.best_effort(),
+                [this](std_msgs::msg::Bool::SharedPtr msg) {
+                    debug_remote_->set_track(msg->data);
+                });
+            debug_joystick_pitch_subscription_ = create_subscription<std_msgs::msg::Float64>(
+                "/debug/remote/joystick_pitch", rclcpp::QoS{1}.best_effort(),
+                [this](std_msgs::msg::Float64::SharedPtr msg) {
+                    debug_remote_->set_joystick_pitch(msg->data);
+                });
+            debug_joystick_yaw_subscription_ = create_subscription<std_msgs::msg::Float64>(
+                "/debug/remote/joystick_yaw", rclcpp::QoS{1}.best_effort(),
+                [this](std_msgs::msg::Float64::SharedPtr msg) {
+                    debug_remote_->set_joystick_yaw(msg->data);
+                });
+        }
+
         top_board_ = std::make_unique<TopBoard>(
             *this, *command_component_, get_parameter("board_serial_top_board").as_string());
         bottom_board_ = std::make_unique<BottomBoard>(
@@ -123,6 +164,7 @@ private:
             , gimbal_pitch_motor_(dual_infantry, dual_infantry_command, "/gimbal/pitch")
             , gimbal_left_friction_(dual_infantry, dual_infantry_command, "/gimbal/left_friction")
             , gimbal_right_friction_(dual_infantry, dual_infantry_command, "/gimbal/right_friction")
+            //构造拨弹盘的电机：
             , gimbal_bullet_feeder_(dual_infantry, dual_infantry_command, "/gimbal/bullet_feeder") {
 
             // TODO(hardware-migration): v2 used the GM6020 current-loop frame (raw_current_max
@@ -249,8 +291,6 @@ private:
                     Spec::kCans.kCan1, {.can_id = 0x1FF, .can_data = top_yaw_packet.as_bytes()})
                 .can_transmit(
                     Spec::kCans.kCan1, {.can_id = 0x200, .can_data = friction_packet.as_bytes()})
-                // TODO(hardware-migration): v2 drove the pitch motor on CAN2 (tx id 0x3 / rx id
-                // 0x213). Verify the physical bus wiring on the real robot.
                 .can_transmit(
                     Spec::kCans.kCan2, {.can_id = 0x3, .can_data = pitch_packet.as_bytes()});
         }
@@ -272,7 +312,6 @@ private:
                     gimbal_bullet_feeder_.store_status(data.can_data);
                 }
             } else if (can == Spec::kCans.kCan2) {
-                // TODO(hardware-migration): v2 received the DM pitch feedback on CAN2 (0x213).
                 if (can_id == 0x213) {
                     gimbal_pitch_motor_.store_status(data.can_data);
                 }
@@ -506,6 +545,14 @@ private:
     rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr gimbal_calibrate_subscription_;
 
     std::unique_ptr<device::RemoteControl> remote_control_;
+
+    std::unique_ptr<device::DebugRemote> debug_remote_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr debug_friction_subscription_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr debug_attack_subscription_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr debug_stop_subscription_;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr debug_track_subscription_;
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr debug_joystick_pitch_subscription_;
+    rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr debug_joystick_yaw_subscription_;
 
     std::unique_ptr<TopBoard> top_board_;
     std::unique_ptr<BottomBoard> bottom_board_;

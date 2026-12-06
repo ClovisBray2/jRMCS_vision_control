@@ -1,0 +1,56 @@
+# =============================================================================
+# 只读标定配置（电机不会出力，只回传状态）
+#   ros2 launch rmcs_bringup rmcs.launch.py robot:=dual-infantry-pitch-calib
+#
+# 只加载 硬件 + value_broadcaster，不加载任何控制器组件。
+# jRMCS 里电机的 control_torque/control_velocity 输入没有生产者时按 0 处理，
+# 因此 pitch / yaw / 摩擦轮 / 拨弹盘 / 底盘 全部拿不到力矩，只会回传状态。
+#
+# 适合：pitch 零点与编码器标定、检查 CAN 通信。
+# 观察：
+#   ros2 topic echo /gimbal/pitch/raw_angle
+#   ros2 topic echo /gimbal/pitch/velocity
+#   ros2 topic echo /gimbal/pitch/error_code
+# =============================================================================
+
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::DualInfantry -> dual_infantry_hardware
+      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+
+
+value_broadcaster:
+  ros__parameters:
+    publish_divider: 10
+    forward_list:
+      - /gimbal/pitch/raw_angle
+      - /gimbal/pitch/angle
+      - /gimbal/pitch/velocity
+      - /gimbal/pitch/torque
+      - /gimbal/pitch/error_code
+      - /gimbal/pitch/temperature
+      - /gimbal/pitch/max_torque
+      # 用 IMU 实际俯仰角反推编码器分辨率/方向
+      - /debug/top_board/imu_pitch
+      - /debug/top_board/imu_roll
+
+
+dual_infantry_hardware:
+  ros__parameters:
+    board_serial_top_board: "D4-2EEA-E236-F8E4-62C8-9974-F3A5"
+    board_serial_bottom_board: "D4-7C74-3B6F-7B82-B341-E573-0470"
+
+    # 只读标定：不启用虚拟遥控
+    debug_remote_enable: false
+
+    bottom_yaw_motor_zero_point: 6705
+    top_yaw_motor_zero_point: 7850
+    pitch_motor_zero_point: 29524
+
+    imu_bias_x: 3
+    imu_bias_y: 8
+    imu_bias_z: 2
+
+    camera_sync_gpio_channel: -1
