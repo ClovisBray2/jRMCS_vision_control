@@ -77,8 +77,9 @@ class MyLaunchDescriptionEntity(LaunchDescriptionEntity):
             )
         )
 
-        # 标签测试配置（tag-test / *-tag-test）是相机/标签调试专用配置：额外拉起「复写纸均值/方差实时统计」节点，
-        # 终端会滚动打印 hits / mean / std / var / 1σ 椭圆（没有 ArUco 标签时自动尝试纸面点迹模式），并发布
+        # 标签测试配置（tag-test / *-tag-test）是相机/标签调试专用配置：额外拉起「复写纸点迹均值/方差实时统计」节点
+        # （等价于 tag-var-live：强制点迹模式，画面里不识别 ArUco 标签；有点迹→发布纸面俯视图并标出点+1σ 椭圆，
+        # 没有点迹→显示相机原画面），终端会滚动打印 hits / mean / std / var / 1σ 椭圆，并发布
         #   /tag_impact/annotated、/tag_impact/annotated/compressed、/tag_impact/stats
         # 供 Foxglove 查看。用环境变量控制：
         #   TAG_IMPACT_MARKER（标签黑边尺寸，米，默认 0.12）
@@ -102,7 +103,7 @@ class MyLaunchDescriptionEntity(LaunchDescriptionEntity):
                 print_every = os.environ.get("TAG_IMPACT_PRINT_EVERY", "30")
                 entities.append(
                     LogInfo(
-                        msg=f"tag-test: 同时启动复写纸均值/方差实时统计 "
+                        msg=f"tag-test: 同时启动复写纸点迹均值/方差实时统计（不识别标签）"
                         f"({image_topic}, marker_size={marker_size} m)"
                     )
                 )
@@ -119,6 +120,7 @@ class MyLaunchDescriptionEntity(LaunchDescriptionEntity):
                             marker_size,
                             "--print-every",
                             print_every,
+                            "--dots-only",
                         ],
                         output="screen",
                     )

@@ -5,16 +5,16 @@
 #   set-robot tag-test && launch-rmcs
 #
 # 【重点】用本配置启动时，rmcs.launch.py 会自动附带启动一个 Python 节点：
-#   rmcs_camera_preview/scripts/tag_impact_stats.py
-# 它订阅 /camera/image_raw，**在终端实时打印复写纸印记的命中数 / 均值 / 方差 / 1σ 椭圆**
-# （画面里看到 ArUco 标签时才有输出；标签没进画面就什么都不打印）：
+#   rmcs_camera_preview/scripts/tag_impact_stats.py（等价于 tag-var-live，只认点迹、不识别标签）
+# 它订阅 /camera/image_raw，**在终端实时打印复写纸点迹的命中数 / 均值 / 方差 / 1σ 椭圆**
+# （纸面上有点迹时才有输出；纸面没进画面就什么都不打印）：
 #   hits=3 mean=(+3.5,+9.9)mm std=(19.3,18.0)mm var=(371,325)mm^2 ellipse=(23.1,12.8)mm@+139deg
 # 同时发布（供 Foxglove 看）：
-#   /tag_impact/annotated            标签俯视图（原始图）
-#   /tag_impact/annotated/compressed 标签俯视图（JPEG，Foxglove Image 面板用这个）
+#   /tag_impact/annotated            纸面俯视图（原始图）
+#   /tag_impact/annotated/compressed 纸面俯视图（JPEG，Foxglove Image 面板用这个）
 #   /tag_impact/stats                统计 JSON（Foxglove Raw Messages 面板）
-# 没检测到 ArUco 标签时，节点会自动尝试「纸面点迹」模式（用纸面四角建立坐标系，终端打印
-# [纸面点迹] 前缀）；也可显式加 --dots-only 强制点迹模式（见复写纸统计文档）。
+# 显示规则：有点迹→标出点并画 1σ 椭圆；没有点迹/没对准→显示相机原画面；
+# 全程不识别视觉标签（ArUco），画面里不会出现标签框。
 #
 # 可用环境变量调整（在 launch 前 export 或直接写在命令前）：
 #   TAG_IMPACT_MARKER=0.12          标签黑边实测边长（米，A4 12cm 标签 = 0.12）
@@ -27,7 +27,8 @@
 #
 # 手动版（不想用 launch 自动统计时）：
 #   set-robot tag-test && launch-rmcs
-#   tag-impact-live 0.12             # 另开终端，实时打印统计（--once 出完整报告）
+#   TAG_TEST_DISABLE_IMPACT=1 set-robot tag-test && launch-rmcs   # 先关掉自动节点
+#   tag-var-live                     # 另开终端，实时打印统计（--once 出完整报告）
 # =====================================================================================
 
 rmcs_executor:

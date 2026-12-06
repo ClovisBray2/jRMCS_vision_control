@@ -1,0 +1,42 @@
+#!/bin/bash
+# 复写纸点迹方差（实时模式）：订阅相机画面，终端滚动打印点迹均值/方差，画面里不识别 ArUco 标签。
+#
+# 画面规则:
+#   - 检测到点迹：发布纸面俯视图，标出每个点、均值十字和 1σ 椭圆，终端同步打印统计；
+#   - 没有点迹/没对准：显示相机原画面（带提示文字），方便对准补拍。
+#
+# 用法:
+#   tag-var-live                     # 实时滚动打印（每 30 帧一行）
+#   tag-var-live --print-every 10    # 每 10 帧打印一次
+#   tag-var-live --max-frames 300    # 处理 300 帧后退出
+#   tag-var-live --once --output /tmp/shot.jpg --json /tmp/shot.json --csv /tmp/shot.csv
+#                                    # 取到一帧有点迹的画面后打印完整报告并退出
+#
+# 前置条件（在另一终端）:
+#   set-robot <机器人配置> && launch-rmcs     # 例：dual-sentry-tag-test / tag-test
+#   （tag-test / *-tag-test 配置下 launch 已自动拉起本统计节点，无需再手动运行；
+#     手动运行请先 TAG_TEST_DISABLE_IMPACT=1 关掉自动节点，避免两个节点抢相机画面）
+#
+# ROS 话题（Foxglove / ros2 topic echo 可看）:
+#   /tag_impact/annotated             sensor_msgs/Image            点迹标注画面（纸面俯视图）
+#   /tag_impact/annotated/compressed  sensor_msgs/CompressedImage  JPEG 压缩版（Foxglove Image 面板用）
+#   /tag_impact/stats                 std_msgs/String              JSON：mean_mm/std_mm/var_mm2/ellipse/hits
+#   例：ros2 topic echo /tag_impact/stats
+#
+# ffplay 看标注画面:
+#   tag-stream 5002 /tag_impact/annotated
+#   ffplay -x 1280 -y 720 -fflags nobuffer -flags low_delay -framedrop \
+#     -protocol_whitelist file,udp,rtp -i <仓库>/foxglove/tag_impact.sdp
+#
+# 噪声大/光照不均时，先拍一张干净纸面照片，追加 --reference 干净纸面.jpg 走差分模式。
+source ~/env_setup.bash
+ROOT="${RMCS_PATH:-/workspaces/RMCS}"
+TOPIC="${TAG_TOPIC:-/camera/image_raw}"
+MARKER_SIZE="0.12"
+# 第一个参数若是数字（米）则当作标签尺寸，否则当作 tag_impact_stats.py 的参数
+if [[ "${1:-}" =~ ^[0-9]*\.?[0-9]+$ ]]; then
+    MARKER_SIZE="${1}"
+    shift
+fi
+exec python3 "${ROOT}/rmcs_ws/src/rmcs_camera_preview/scripts/tag_impact_stats.py" \
+    --topic "${TOPIC}" --marker-size "${MARKER_SIZE}" "$@" --dots-only

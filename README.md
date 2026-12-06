@@ -23,7 +23,7 @@ main-jrmcs分支为本项目的主分支与默认分支，main分支保留用作
   —— 概念补课（ROS2 / rmcs_executor 组件 / 内部接口 vs ROS 话题 / TF / 相机链路）、目录地图、
   推荐的代码阅读顺序、从零构建与运行、常用脚本速查、排障手册。
 - [复写纸统计：如何在终端日志里输出均值方差](docs/zh-cn/复写纸统计-终端输出均值方差.md)
-  —— 用 `tag-impact` / `tag-impact-live` 计算视觉标签弹着点的均值、方差、协方差与 1σ 椭圆，
+  —— 用 `tag-var` / `tag-var-live` 计算复写纸点迹的均值、方差、协方差与 1σ 椭圆，
   以及 `ros2 topic echo /tag_impact/stats` 的 JSON 读法。
 
 相机/标签链路的细节（端口约定、Foxglove 低延迟画面、帧率优化）见

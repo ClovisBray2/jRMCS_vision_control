@@ -13,8 +13,9 @@
 #   set-robot dual-infantry-tag-test && launch-rmcs
 #   另一个终端：tag-aim 0.12（或 tag-detect 0.12）
 #
-# 注意：启动时 rmcs.launch.py 会自动附带启动复写纸均值/方差实时统计（tag_impact_stats），
-#       终端会滚动打印 hits/mean/std/var，并发布 /tag_impact/* 供 Foxglove 查看。
+# 注意：启动时 rmcs.launch.py 会自动附带启动复写纸点迹均值/方差实时统计（等价 tag-var-live，
+#       只认纸面点迹、不识别视觉标签）：终端滚动打印 hits/mean/std/var，并发布 /tag_impact/* 供 Foxglove 查看；
+#       画面里有点迹时标出点+1σ 椭圆，没有点迹时显示相机原画面。
 #       可用 TAG_IMPACT_MARKER 指定标签尺寸、TAG_TEST_DISABLE_IMPACT=1 关闭。
 # =====================================================================================
 

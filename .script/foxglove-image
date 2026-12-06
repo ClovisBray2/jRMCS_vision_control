@@ -5,7 +5,7 @@
 #   foxglove-image                        # /camera/image_raw -> /camera/image_raw/compressed（10fps）
 #   foxglove-image /autoaim/annotated_image   # 装甲板自瞄画面
 #   foxglove-image /tag_detect/annotated      # 标签识别画面（tag_detect.py 已自带压缩，一般不用）
-#   foxglove-image /tag_impact/annotated      # 统计画面（tag_impact_stats.py 已自带压缩，一般不用）
+#   foxglove-image /tag_impact/annotated      # 点迹统计画面（tag-var-live 已自带压缩，一般不用）
 #   foxglove-image /camera/image_raw 15 2 70  # 15fps、2 倍降采样、JPEG 质量 70（更省带宽）
 #
 # Foxglove 里：Image 面板 -> Topic 选 <input_topic>/compressed。
