@@ -52,6 +52,15 @@ install(
     lib/
 )
 
+# 脚本安装到 share：rmcs.launch.py 在 tag-test 配置下会自动拉起
+# scripts/tag_impact_stats.py（复写纸均值/方差实时统计），部署机同步 install 后同样可用。
+install(
+    DIRECTORY
+    scripts
+    DESTINATION
+    share/${PROJECT_NAME}
+)
+
 ## plugins for rmcs_executor
 pluginlib_export_plugin_description_file(
     rmcs_executor plugins.xml

@@ -3,6 +3,7 @@
 #
 # 用法:
 #   tag-impact-live 0.12                 # 实时滚动打印统计（每 30 帧一行）
+#   tag-impact-live --dots-only          # 画面里只有复写纸点迹、没有 ArUco 图案时
 #   tag-impact-live 0.12 --once          # 取到一帧带标签的画面后打印完整报告并退出
 #   tag-impact-live 0.12 --once --output /tmp/shot.jpg --json /tmp/shot.json --csv /tmp/shot.csv
 #   tag-impact-live 0.12 --print-every 60

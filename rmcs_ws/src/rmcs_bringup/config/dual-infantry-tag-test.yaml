@@ -1,0 +1,299 @@
+# =====================================================================================
+# dual-infantry-tag-test.yaml —— 双步兵车的「视觉标签测试」专用配置（高帧率版本）
+#
+# 与 dual-infantry.yaml 的差别：
+#   1. 不加载 rmcs::AutoAimComponent（装甲板自瞄）：它在开发机上跑 OpenVINO 60fps 推理、
+#      还往 RTP 推可视化流，会吃满 CPU 把相机帧率拖低；标签链路不需要它。
+#      需要装甲板自瞄时改用 dual-infantry.yaml。
+#   2. 新增相机预览 component（camera_preview -> /camera/image_raw）与标签瞄准桥
+#      （rmcs::TagAimComponent -> /tag_aim/*），使「相机看标签 + 云台瞄准标签」可用。
+#   3. auto_aim_capturer 采集帧率 30。
+#
+# 用法：
+#   set-robot dual-infantry-tag-test && launch-rmcs
+#   另一个终端：tag-aim 0.12（或 tag-detect 0.12）
+#
+# 注意：启动时 rmcs.launch.py 会自动附带启动复写纸均值/方差实时统计（tag_impact_stats），
+#       终端会滚动打印 hits/mean/std/var，并发布 /tag_impact/* 供 Foxglove 查看。
+#       可用 TAG_IMPACT_MARKER 指定标签尺寸、TAG_TEST_DISABLE_IMPACT=1 关闭。
+# =====================================================================================
+
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::DualInfantry -> dual_infantry_hardware
+
+      - rmcs_core::referee::Status -> referee_status
+      - rmcs_core::referee::Command -> referee_command
+
+      - rmcs_core::referee::command::Interaction -> referee_interaction
+      - rmcs_core::referee::command::interaction::Ui -> referee_ui
+      - rmcs_core::referee::app::ui::DualInfantry -> dual_infantry_ui
+
+      - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
+      - rmcs_core::controller::gimbal::DualYawSolver -> dual_yaw_solver
+      - rmcs_core::controller::gimbal::SmcDualYawController -> dual_yaw_controller
+      - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_err_pid_controller
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
+
+      - rmcs_core::controller::shooting::FrictionWheelController -> friction_wheel_controller
+      - rmcs_core::controller::shooting::HeatController -> heat_controller
+      - rmcs_core::controller::shooting::BulletFeederController17mm -> bullet_feeder_controller
+      - rmcs_core::controller::pid::PidController -> left_friction_velocity_pid_controller
+      - rmcs_core::controller::pid::PidController -> right_friction_velocity_pid_controller
+      - rmcs_core::controller::pid::PidController -> bullet_feeder_velocity_pid_controller
+
+      # 标签测试：不加载装甲板自瞄（OpenVINO 推理会吃满 CPU，把相机帧率拖低）。
+      # 需要装甲板自瞄时改用 dual-infantry.yaml，或恢复下面这一行：
+      # - rmcs::AutoAimComponent -> auto_aim_component
+      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      # 相机预览：把采集帧转成 ROS 图像 /camera/image_raw（tag_detect / 复写纸统计都用它）
+      - rmcs::CameraPreviewComponent -> camera_preview
+      # 视觉标签瞄准桥：订阅 tag_detect.py 的 /tag_detect/markers，方向发给 SimpleGimbalController
+      - rmcs::TagAimComponent -> tag_aim
+
+      - rmcs_core::controller::chassis::ChassisController -> chassis_controller
+      - rmcs_core::controller::chassis::JChassisPowerController -> chassis_power_controller
+      - rmcs_core::controller::chassis::JOmniWheelController -> omni_wheel_controller
+
+      - rmcs_core::controller::diagnosis::Diagnosis -> diagnosis
+      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+
+value_broadcaster:
+  ros__parameters:
+    publish_divider: 10
+
+    forward_list:
+      - /gimbal/pitch/velocity_imu
+      - /gimbal/pitch/control_velocity
+      - /gimbal/pitch/control_torque
+      - /gimbal/pitch/control_angle_error
+      - /gimbal/top_yaw/control_torque
+      - /gimbal/bottom_yaw/control_torque
+      - /gimbal/yaw/velocity_imu
+      - /debug/sliding_value
+      - /chassis/power
+      - /chassis/supercap/voltage
+      - /chassis/control_velocity
+      - /chassis/control_power_limit
+
+# 相机预览参数：720x540 @ 30fps（scale 2 = 降采样 2 倍）
+camera_preview:
+  ros__parameters:
+    input_topic: "/gimbal/auto_aim/camera_frame"
+    output_topic: "/camera/image_raw"
+    preview_fps: 30.0
+    scale: 2
+
+# 视觉标签瞄准参数（rmcs::TagAimComponent），含义见 rmcs_camera_preview/README.md
+tag_aim:
+  ros__parameters:
+    markers_topic: "/tag_detect/markers"
+    target_id: -1
+    min_distance: 0.2
+    max_distance: 8.0
+    smoothing: 0.35
+    deadband_deg: 0.3
+    release_timeout: 0.3
+    publish_marker: true
+    marker_topic: "/tag_aim/marker"
+    optical_frame: "camera"
+
+auto_aim_capturer:
+  ros__parameters:
+    # Hardware-triggered capture is not wired yet: the camera exposure signal must be routed to a
+    # C-board GPIO channel and `camera_sync_gpio_channel` set under `dual_infantry_hardware` below.
+    # Once that is done, flip this to true so the capturer pairs frames with the board clock.
+    use_hardware_sync: false
+    # 标签测试 30fps 足够（原来默认 249.1 是相机上限；降低可省 CPU/USB 带宽）
+    framerate: 30.0
+    # camera_name: ""
+    # exposure_us: 2000.0
+    # gain: 16.9807
+    # framerate: 249.1
+    # invert_image: false
+    # rls_tau_sec: 10.0
+    # delay_ms: 0.0
+
+
+dual_infantry_hardware:
+  ros__parameters:
+
+    # TODO(hardware): confirm the board serials of the real dual-infantry boards.
+    board_serial_top_board: "D4-2EEA-E236-F8E4-62C8-9974-F3A5"
+    board_serial_bottom_board: "D4-7C74-3B6F-7B82-B341-E573-0470"
+
+    # Migrated from reATRM dual-infantry (v2); re-calibrate on the real robot.
+    bottom_yaw_motor_zero_point: 6705
+    top_yaw_motor_zero_point: 7850
+    pitch_motor_zero_point: 35030
+
+    imu_bias_x: 3
+    imu_bias_y: 8
+    imu_bias_z: 2
+
+    # TODO(hardware): set to the C-board GPIO channel wired to the camera exposure signal, then
+    # enable `use_hardware_sync` under `auto_aim_capturer`. -1 keeps hardware sync disabled.
+    camera_sync_gpio_channel: -1
+
+gimbal_controller:
+  ros__parameters:
+    shift_control_clamp: 0.0045
+
+    upper_limit: -0.28
+    lower_limit: 0.35
+
+    joystick_left_bias_y: 0.0
+    joystick_left_bias_x: 0.0
+
+    depond_motors:
+      - /gimbal/pitch
+      - /gimbal/top_yaw
+      - /gimbal/bottom_yaw
+
+    yaw_upper_limit: 1000000.0
+    yaw_lower_limit: -1000000.0
+
+    # 视觉标签瞄准：false = 看到标签就自动接管云台（标签测试用）
+    tag_aim_requires_remote: false
+
+dual_yaw_controller:
+  ros__parameters:
+    top_yaw_angle_kp: 18.0
+    top_yaw_angle_ki: 0.0
+    top_yaw_angle_kd: 0.0
+    top_yaw_angle_integral_min: -6.0
+    top_yaw_angle_integral_max: 6.0
+    top_yaw_angle_output_min: -6.0
+    top_yaw_angle_output_max: 6.0
+    top_yaw_velocity_kp: 1.0
+    top_yaw_velocity_ki: 0.0
+    top_yaw_velocity_kd: 0.0
+    top_yaw_velocity_integral_min: -1.5
+    top_yaw_velocity_integral_max: 1.5
+    top_yaw_velocity_output_min: -1.5
+    top_yaw_velocity_output_max: 1.5
+    bottom_yaw_smc_c: 3.0
+    bottom_yaw_smc_k: 1.5
+    bottom_yaw_smc_epsilon: 0.3
+    bottom_yaw_smc_phi: 0.1
+    bottom_yaw_inertia: 0.5
+
+    bottom_yaw_max_torque: 2.0
+    bottom_yaw_accel_ff_alpha: 0.3
+    top_yaw_angle_limit: 0.9
+
+dual_yaw_solver:
+  ros__parameters:
+    top_yaw_limit: 0.7854
+    spin_angle_bias: 0.0
+
+chassis_controller:
+  ros__parameters:
+
+    translational_velocity_max: 99.0
+    angular_velocity_max: 25.0
+
+omni_wheel_controller:
+  ros__parameters:
+    mass: 15.0
+    moment_of_inertia: 4.08
+    chassis_radius_x: 0.165
+    chassis_radius_y: 0.165
+    wheel_radius: 0.07
+    spinning_bias_adjust: false
+    spinning_bias_coefficient: -0.08
+    power_limit_default: 45.0
+
+pitch_angle_err_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/control_angle_error
+    control: /gimbal/pitch/control_velocity
+    kp: 6.0
+    ki: 0.0
+    kd: 60.0
+    integral_min: -5.0
+    integral_max: 5.0
+
+pitch_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/velocity_imu
+    setpoint: /gimbal/pitch/control_velocity
+    control: /gimbal/pitch/control_torque
+    kp: 1.2
+    ki: 0.0
+    kd: 15.0
+    integral_min: -2.0
+    integral_max: 2.0
+
+friction_wheel_controller:
+  ros__parameters:
+    friction_wheels:
+      - /gimbal/left_friction
+      - /gimbal/right_friction
+    friction_velocities:
+      - 600.0
+      - 600.0
+    friction_soft_start_stop_time: 1.0
+
+heat_controller:
+  ros__parameters:
+    heat_per_shot: 10000
+    reserved_heat: 20000
+
+bullet_feeder_controller:
+  ros__parameters:
+    bullets_per_feeder_turn: 8.0
+    shot_frequency: 12.0
+    safe_shot_frequency: 10.0
+    eject_frequency: 10.0
+    eject_time: 0.15
+    deep_eject_frequency: 15.0
+    deep_eject_time: 0.20
+    single_shot_max_stop_delay: 2.0
+    bullet_allowance_default: 100
+
+left_friction_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/left_friction/velocity
+    setpoint: /gimbal/left_friction/control_velocity
+    control: /gimbal/left_friction/control_torque
+    kp: 0.003436926
+    ki: 0.0
+    kd: 0.0
+
+right_friction_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/right_friction/velocity
+    setpoint: /gimbal/right_friction/control_velocity
+    control: /gimbal/right_friction/control_torque
+    kp: 0.003436926
+    ki: 0.0
+    kd: 0.0
+
+bullet_feeder_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/bullet_feeder/velocity
+    setpoint: /gimbal/bullet_feeder/control_velocity
+    control: /gimbal/bullet_feeder/control_torque
+    kp: 0.0
+    ki: 0.0
+    kd: 0.0
+
+diagnosis:
+  ros__parameters:
+    motors:
+      - /gimbal/pitch
+      - /gimbal/top_yaw
+      - /gimbal/bottom_yaw
+      - /gimbal/left_friction
+      - /gimbal/right_friction
+      - /gimbal/bullet_feeder
+      - /chassis/left_front_wheel
+      - /chassis/right_front_wheel
+      - /chassis/left_back_wheel
+      - /chassis/right_back_wheel
+
+    enable_motor_check: true
+    enable_supercap_check: true

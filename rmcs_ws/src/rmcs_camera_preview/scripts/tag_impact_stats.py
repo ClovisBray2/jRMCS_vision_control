@@ -7,10 +7,17 @@
 用法 2：直接订阅相机话题（在车上实时看）
     python3 tag_impact_stats.py --topic /camera/image_raw --marker-size 0.12
 
+用法 3：画面里没有 ArUco 图案、只有复写纸点迹（点迹模式）
+    python3 tag_impact_stats.py --image 背面照片.jpg --dots-only
+    python3 tag_impact_stats.py --topic /camera/image_raw --dots-only
+
 原理
     1. 用 OpenCV ArUco 检测画面里的标签（默认 DICT_4X4_50、id 0、黑边 12cm）；
-    2. 用标签四角做单应变换，把图像「拉平」成标签坐标系下的俯视图
-       （x 向右、y 向上，原点为标签中心，单位毫米）；
+       —— 若画面里没有标签图案（只有复写纸点迹），加 --dots-only 走「纸面点迹」模式：
+          用纸面（默认 A4 210x297mm）的四个角建立坐标系（原点=纸面中心、x 右、y 上、mm），
+          再检测深色点迹；标签居中打印在 A4 上时，纸面中心就是标签中心。
+    2. 用标签/纸面四角做单应变换，把图像「拉平」成坐标系下的俯视图
+       （x 向右、y 向上，原点为标签中心/纸面中心，单位毫米）；
     3. 在标签区域（可外扩 --search-margin-mm）里找深色印记：
        - 默认模式：按亮度阈值找暗斑，并用「标签自身应有的黑白格」掩膜排除印刷图案；
        - 参考模式（--reference 干净标签照片）：与干净照片做差，找新增印记，
@@ -168,6 +175,286 @@ def find_tag_quad_fallback(gray, dictionary, marker_id, min_side_px=48, max_aspe
 # --------------------------------------------------------------------------------------
 # 图像工具
 # --------------------------------------------------------------------------------------
+
+# --------------------------------------------------------------------------------------
+# 点迹模式（纸面坐标系）：照片/画面里没有 ArUco 标签图案，只有复写纸留下的深色点
+# --------------------------------------------------------------------------------------
+# 用 A4 纸（或任意已知尺寸的纸）的四个角建立物理坐标系：原点=纸面中心、x 右、y 上、单位 mm。
+# 若标签是居中打印在 A4 上（tag_id0_12cm_A4.png 就是这样），纸面中心即标签中心。
+
+def order_quad(points):
+    """把任意顺序的 4 个角点整理成 [左上, 右上, 右下, 左下]（适合大致正放的纸面）。"""
+    pts = np.asarray(points, dtype=np.float32).reshape(4, 2)
+    total = pts.sum(axis=1)
+    diff = np.diff(pts, axis=1).ravel()
+    tl = pts[np.argmin(total)]
+    br = pts[np.argmax(total)]
+    tr = pts[np.argmin(diff)]
+    bl = pts[np.argmax(diff)]
+    return np.array([tl, tr, br, bl], dtype=np.float32)
+
+
+def find_paper_quad(image):
+    """在原图里找纸面的四边形（亮色纸张、背景较暗时最稳）。找不到返回 None。"""
+    gray = to_gray(image)
+    blur = cv2.GaussianBlur(gray, (7, 7), 0)
+    _, bright = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    contours, _ = cv2.findContours(bright, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    image_area = float(gray.shape[0] * gray.shape[1])
+    best, best_score = None, 0.0
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        if area < image_area * 0.2 or area > image_area * 0.99:
+            continue
+        perimeter = cv2.arcLength(contour, True)
+        approx = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
+        if len(approx) == 4:
+            pts = approx.reshape(4, 2)
+        else:
+            pts = cv2.boxPoints(cv2.minAreaRect(contour))
+        pts = order_quad(pts)
+        edge1 = float(np.linalg.norm(pts[1] - pts[0]))
+        edge2 = float(np.linalg.norm(pts[2] - pts[1]))
+        if edge1 < 40 or edge2 < 40:
+            continue
+        aspect = max(edge1, edge2) / max(min(edge1, edge2), 1.0)
+        if not (1.05 <= aspect <= 2.5):
+            continue
+        # 评分：面积越大越像纸面
+        if area > best_score:
+            best, best_score = pts, area
+    return best
+
+
+def resolve_paper_orientation(corners, args):
+    """决定纸面映射到坐标系的宽/高（mm）。
+
+    - auto（默认）：按四边形上边与左边长度判断照片里纸面是横放还是竖放，
+      使输出俯视图的宽高比与照片一致，不会把画面拉成细长；
+    - portrait / landscape：强制指定。
+    """
+    short_mm = min(args.paper_width_mm, args.paper_height_mm)
+    long_mm = max(args.paper_width_mm, args.paper_height_mm)
+    pts = np.asarray(corners, dtype=np.float32).reshape(4, 2)
+    edge_top = float(np.linalg.norm(pts[1] - pts[0]))
+    edge_left = float(np.linalg.norm(pts[3] - pts[0]))
+    mode = getattr(args, "paper_orientation", "auto")
+    if mode == "portrait":
+        return short_mm, long_mm
+    if mode == "landscape":
+        return long_mm, short_mm
+    # auto：照片里纸面哪条边长，哪条边就是“宽”
+    return (long_mm, short_mm) if edge_top >= edge_left else (short_mm, long_mm)
+
+
+def paper_warp(image, corners, paper_w_mm, paper_h_mm, px_per_mm):
+    px_per_mm = max(float(px_per_mm), 0.1)
+    width = max(int(round(paper_w_mm * px_per_mm)), 32)
+    height = max(int(round(paper_h_mm * px_per_mm)), 32)
+
+    def mm_to_px(x_mm, y_mm):
+        return ((x_mm / paper_w_mm + 0.5) * width, (0.5 - y_mm / paper_h_mm) * height)
+
+    half_w, half_h = paper_w_mm / 2.0, paper_h_mm / 2.0
+    dst = np.array(
+        [
+            mm_to_px(-half_w, +half_h),
+            mm_to_px(+half_w, +half_h),
+            mm_to_px(+half_w, -half_h),
+            mm_to_px(-half_w, -half_h),
+        ],
+        dtype=np.float32,
+    )
+    src = np.asarray(corners, dtype=np.float32).reshape(4, 2)
+    homography = cv2.getPerspectiveTransform(src, dst)
+    canvas = cv2.warpPerspective(to_bgr(image), homography, (width, height))
+    return canvas, homography, width, height
+
+
+def parse_paper_corners(values):
+    if values is None:
+        return None
+    if len(values) != 8:
+        raise SystemExit("--paper-corners 需要 8 个数字：x1 y1 x2 y2 x3 y3 x4 y4（任意顺序）")
+    return order_quad(np.array(values, dtype=np.float32))
+
+
+def detect_paper_dots(canvas, reference_canvas, args, paper_w_mm, paper_h_mm, px_per_mm, width, height):
+    """在纸面俯视图里找复写纸留下的深色点迹，返回 hits（x_mm/y_mm 相对纸面中心）。"""
+    gray = cv2.GaussianBlur(to_gray(canvas), (3, 3), 0)
+    if reference_canvas is not None:
+        ref_gray = cv2.GaussianBlur(to_gray(reference_canvas), (3, 3), 0)
+        candidate = (cv2.absdiff(gray, ref_gray) > args.diff_threshold).astype(np.uint8) * 255
+    else:
+        candidate = (gray < args.dark_threshold).astype(np.uint8) * 255
+        candidate = cv2.morphologyEx(candidate, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+
+    # 只在纸面内部找（去掉纸张边缘 3mm 左右）
+    margin = max(float(getattr(args, "paper_margin_mm", 3.0)), 0.0)
+    half_w, half_h = paper_w_mm / 2.0, paper_h_mm / 2.0
+    x0 = int(round(((-half_w + margin) / paper_w_mm + 0.5) * width))
+    x1 = int(round(((half_w - margin) / paper_w_mm + 0.5) * width))
+    y0 = int(round((0.5 - (half_h - margin) / paper_h_mm) * height))
+    y1 = int(round((0.5 + (half_h - margin) / paper_h_mm) * height))
+    search = np.zeros_like(gray)
+    search[y0:y1, x0:x1] = 255
+    candidate = cv2.bitwise_and(candidate, search)
+
+    min_area_px = args.min_area_mm2 * px_per_mm * px_per_mm
+    max_area_px = args.max_area_mm2 * px_per_mm * px_per_mm
+    min_side_px = args.min_diameter_mm * px_per_mm
+    max_side_px = args.max_diameter_mm * px_per_mm
+
+    contours, _ = cv2.findContours(candidate, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    hits = []
+    for contour in contours:
+        area_px = cv2.contourArea(contour)
+        if area_px < min_area_px or area_px > max_area_px:
+            continue
+        perimeter = cv2.arcLength(contour, True)
+        if perimeter <= 0:
+            continue
+        circularity = 4.0 * math.pi * area_px / (perimeter * perimeter)
+        if circularity < args.min_circularity:
+            continue
+        bx, by, bw, bh = cv2.boundingRect(contour)
+        if bw < min_side_px or bh < min_side_px or bw > max_side_px or bh > max_side_px:
+            continue
+        aspect = max(bw, bh) / max(1.0, float(min(bw, bh)))
+        if aspect > args.max_aspect:
+            continue
+        moments = cv2.moments(contour)
+        if abs(moments["m00"]) < 1e-9:
+            continue
+        cx = moments["m10"] / moments["m00"]
+        cy = moments["m01"] / moments["m00"]
+        x_mm = (cx / width - 0.5) * paper_w_mm
+        y_mm = (0.5 - cy / height) * paper_h_mm
+        if abs(x_mm) > half_w - margin or abs(y_mm) > half_h - margin:
+            continue
+        hits.append(
+            {
+                "x_mm": float(x_mm),
+                "y_mm": float(y_mm),
+                "area_mm2": float(area_px / (px_per_mm * px_per_mm)),
+                "circularity": float(circularity),
+                "cx_px": float(cx),
+                "cy_px": float(cy),
+            }
+        )
+    hits.sort(key=lambda hit: (hit["x_mm"], hit["y_mm"]))
+    return hits
+
+
+def draw_paper(canvas, hits, stats, paper_w_mm, paper_h_mm, px_per_mm):
+    """在纸面俯视图上画点迹、均值十字、1σ 椭圆。"""
+    image = canvas.copy()
+    width, height = image.shape[1], image.shape[0]
+    half_w, half_h = paper_w_mm / 2.0, paper_h_mm / 2.0
+
+    def to_px(x_mm, y_mm):
+        return (
+            int(round((x_mm / paper_w_mm + 0.5) * width)),
+            int(round((0.5 - y_mm / paper_h_mm) * height)),
+        )
+
+    cv2.rectangle(image, (2, 2), (width - 3, height - 3), (120, 120, 255), 1)
+    for index, hit in enumerate(hits):
+        center = to_px(hit["x_mm"], hit["y_mm"])
+        cv2.circle(image, center, 6, (0, 255, 0), 1)
+        cv2.putText(
+            image,
+            str(index + 1),
+            (center[0] + 8, center[1] - 4),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (0, 255, 0),
+            1,
+            cv2.LINE_AA,
+        )
+    if hits:
+        mean_px = to_px(stats["mean_mm"][0], stats["mean_mm"][1])
+        cv2.drawMarker(image, mean_px, (0, 0, 255), cv2.MARKER_CROSS, 16, 2)
+        ellipse = stats["ellipse"]
+        axes = (
+            max(1, int(round(ellipse["major_mm"] * px_per_mm))),
+            max(1, int(round(ellipse["minor_mm"] * px_per_mm))),
+        )
+        cv2.ellipse(image, mean_px, axes, -ellipse["angle_deg"], 0, 360, (255, 200, 0), 1)
+    lines = [
+        f"N={stats['count']}",
+        f"mean=({stats['mean_mm'][0]:+.1f},{stats['mean_mm'][1]:+.1f}) mm",
+        f"std=({stats['std_mm'][0]:.1f},{stats['std_mm'][1]:.1f}) mm",
+        f"paper {paper_w_mm:.0f}x{paper_h_mm:.0f} mm",
+    ]
+    for row, text in enumerate(lines):
+        cv2.putText(
+            image,
+            text,
+            (6, 18 + row * 16),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (0, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+    return image
+
+
+def analyze_dots_only(image, args, reference=None):
+    """点迹模式：用纸面四边形建立物理坐标系，再检测复写纸点迹并统计。
+
+    reference 为 (reference_image, reference_corner) 时走差分模式（需要干净照片）。
+    """
+    working = maybe_undistort(image, args)
+    corners = parse_paper_corners(args.paper_corners) if args.paper_corners else find_paper_quad(working)
+    if corners is None:
+        raise RuntimeError(
+            "点迹模式：没有找到纸面四边形。请把整张纸拍进画面（背景要有对比），"
+            "或用 --paper-corners \"x1,y1,x2,y2,x3,y3,x4,y4\" 手动给出纸面四角。"
+        )
+    # 纸面横放还是竖放：按四边形上边/左边的长度自动判断，避免把画面强行拉成细长
+    paper_w_mm, paper_h_mm = resolve_paper_orientation(corners, args)
+    canvas, homography, width, height = paper_warp(
+        working, corners, paper_w_mm, paper_h_mm, args.paper_px_per_mm
+    )
+
+    reference_canvas = None
+    if reference is not None:
+        reference_image, reference_corners = reference
+        reference_canvas, _, _, _ = paper_warp(
+            reference_image,
+            reference_corners,
+            paper_w_mm,
+            paper_h_mm,
+            args.paper_px_per_mm,
+        )
+    hits = detect_paper_dots(
+        canvas,
+        reference_canvas,
+        args,
+        paper_w_mm,
+        paper_h_mm,
+        args.paper_px_per_mm,
+        width,
+        height,
+    )
+    stats = compute_stats(hits)
+    stats["mode"] = "dots"
+    stats["frame"] = "paper"
+    stats["paper_size_mm"] = [paper_w_mm, paper_h_mm]
+    return {
+        "canvas": canvas,
+        "homography": homography,
+        "width": width,
+        "height": height,
+        "paper_w_mm": paper_w_mm,
+        "paper_h_mm": paper_h_mm,
+        "hits": hits,
+        "stats": stats,
+        "original": working,
+    }
+
 
 def to_gray(image):
     if image.ndim == 2:
@@ -538,11 +825,19 @@ def draw_original(original, hits, homography):
 
 def print_report(stats, hits, marker_size):
     count = stats["count"]
+    frame_desc = (
+        "纸面坐标系：x 右 / y 上 / 原点=纸面中心 / 单位 mm"
+        if stats.get("mode") == "dots"
+        else "标签坐标系：x 右 / y 上 / 原点=标签中心 / 单位 mm"
+    )
+    paper_desc = ""
+    if stats.get("mode") == "dots" and stats.get("paper_size_mm"):
+        paper_desc = f"纸面 {stats['paper_size_mm'][0]:.0f}x{stats['paper_size_mm'][1]:.0f} mm；"
     print()
     print("=" * 72)
     print(
-        f"复写纸印记统计：命中 {count} 处（标签尺寸 {marker_size * 100:.1f} cm；"
-        "标签坐标系：x 右 / y 上 / 原点=标签中心 / 单位 mm）"
+        f"复写纸印记统计：命中 {count} 处（{paper_desc}"
+        f"标签尺寸 {marker_size * 100:.1f} cm；{frame_desc}）"
     )
     print("-" * 72)
     if count == 0:
@@ -618,13 +913,20 @@ def locate_tag(image, args, dictionary, parameters, tag_id_hint=-1):
 
 
 def load_reference(args, dictionary, parameters):
-    """读取并预处理参考图（干净标签），返回 (reference_image, corner) 或 None。"""
+    """读取并预处理参考图（干净标签 / 干净纸面），返回 (reference_image, corner) 或 None。"""
     if not args.reference:
         return None
     reference = cv2.imread(args.reference, cv2.IMREAD_COLOR)
     if reference is None:
         raise SystemExit(f"无法读取参考图: {args.reference}")
     reference = maybe_undistort(reference, args)
+    if args.dots_only:
+        corner = find_paper_quad(reference)
+        if corner is None:
+            raise SystemExit(
+                f"点迹模式：参考图里没有找到纸面四边形（需要整张纸可见、背景有对比）: {args.reference}"
+            )
+        return reference, corner
     located = locate_tag(reference, args, dictionary, parameters)
     if located is None:
         raise SystemExit(f"参考图里没有找到标签 id={args.tag_id}: {args.reference}")
@@ -689,9 +991,19 @@ def analyze(image, args, dictionary, parameters, reference):
 def write_outputs(result, args, stem):
     stats = result["stats"]
     hits = result["hits"]
-    annotated = draw_canonical(
-        result["canvas"], hits, stats, args.marker_size, args.extent, result["width"]
-    )
+    if stats.get("mode") == "dots":
+        annotated = draw_paper(
+            result["canvas"],
+            hits,
+            stats,
+            result.get("paper_w_mm", args.paper_width_mm),
+            result.get("paper_h_mm", args.paper_height_mm),
+            args.paper_px_per_mm,
+        )
+    else:
+        annotated = draw_canonical(
+            result["canvas"], hits, stats, args.marker_size, args.extent, result["width"]
+        )
 
     output_path = args.output or f"{stem}_impact.jpg"
     cv2.imwrite(output_path, annotated)
@@ -727,10 +1039,20 @@ def run_file_mode(args, dictionary, parameters):
     if image is None:
         raise SystemExit(f"无法读取图片: {args.image}")
     reference = load_reference(args, dictionary, parameters)
-    try:
-        result = analyze(image, args, dictionary, parameters, reference)
-    except RuntimeError as exc:
-        raise SystemExit(str(exc)) from exc
+    if args.dots_only:
+        try:
+            result = analyze_dots_only(image, args, reference)
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from exc
+    else:
+        try:
+            result = analyze(image, args, dictionary, parameters, reference)
+        except RuntimeError as exc:
+            raise SystemExit(
+                str(exc)
+                + "\n提示：如果照片里只有复写纸点迹（没有 ArUco 标签图案），"
+                "请加 --dots-only 使用点迹模式。"
+            ) from exc
     print_report(result["stats"], result["hits"], args.marker_size)
     write_outputs(result, args, os.path.splitext(args.image)[0])
 
@@ -750,7 +1072,10 @@ def run_ros_mode(args, dictionary, parameters):
         def __init__(self):
             super().__init__("tag_impact_stats")
             self.frame_count = 0
+            self.received_count = 0
             self.last_compressed_time = 0.0
+            self.last_no_tag_log = 0.0
+            self.dots_mode_announced = False
             self.annotated_pub = self.create_publisher(Image, "/tag_impact/annotated", 1)
             self.compressed_pub = self.create_publisher(
                 CompressedImage, args.compressed_topic, best_effort
@@ -764,6 +1089,47 @@ def run_ros_mode(args, dictionary, parameters):
                 f"stats}}"
             )
 
+        def publish_camera_preview(self, image, msg, text=""):
+            """没有可用统计时，把原始相机画面降采样后发到压缩话题（保持正常比例），可选提示文字。"""
+            now = self.get_clock().now().nanoseconds * 1e-9
+            if now - self.last_compressed_time < 1.0 / max(args.compressed_fps, 1.0):
+                return
+            self.last_compressed_time = now
+            if text and now - self.last_no_tag_log >= 2.0:
+                self.last_no_tag_log = now
+                print(f"{text}：请把标签/纸面对准相机（点迹模式需整张纸入镜、背景有对比）")
+
+            preview = to_bgr(image)
+            # 降采样一半保持正常比例（720x540 -> 360x270），只用于“看相机对准了没有”
+            if preview.shape[1] > 400:
+                preview = cv2.resize(
+                    preview,
+                    (preview.shape[1] // 2, preview.shape[0] // 2),
+                    interpolation=cv2.INTER_AREA,
+                )
+            if text:
+                cv2.putText(
+                    preview,
+                    text,
+                    (10, 24),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 0, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+            ok, encoded = cv2.imencode(
+                ".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, args.jpeg_quality]
+            )
+            if not ok:
+                return
+            compressed = CompressedImage()
+            compressed.header.stamp = msg.header.stamp
+            compressed.header.frame_id = "camera"
+            compressed.format = "jpeg"
+            compressed.data = encoded.tobytes()
+            self.compressed_pub.publish(compressed)
+
         def on_image(self, msg):
             if msg.height <= 0 or msg.width <= 0:
                 return
@@ -776,11 +1142,36 @@ def run_ros_mode(args, dictionary, parameters):
             else:
                 return
 
-            try:
-                result = analyze(image.copy(), args, dictionary, parameters, reference)
-            except RuntimeError:
-                # 视野里没有标签：跳过这一帧
+            self.received_count += 1
+            if args.max_frames and self.received_count >= args.max_frames:
+                self.get_logger().info("达到 --max-frames，退出。")
+                rclpy.shutdown()
                 return
+
+            mode = "tag"
+            if args.dots_only:
+                # 强制点迹模式（画面里没有 ArUco 图案，只有复写纸点迹）
+                try:
+                    result = analyze_dots_only(image.copy(), args, reference)
+                except RuntimeError:
+                    self.publish_camera_preview(image, msg, "no tag / paper found")
+                    return
+                mode = "dots"
+            else:
+                try:
+                    result = analyze(image.copy(), args, dictionary, parameters, reference)
+                except RuntimeError:
+                    # 视野里没有 ArUco 标签：先尝试“纸面点迹”模式（复写纸点迹场景），
+                    # 失败再给 Foxglove 送一帧“相机画面 + 提示”。
+                    try:
+                        result = analyze_dots_only(image.copy(), args, reference)
+                        mode = "dots"
+                        if not self.dots_mode_announced:
+                            self.dots_mode_announced = True
+                            print("没有检测到 ArUco 标签，已切换到「纸面点迹」模式（用纸面四角建立坐标系）")
+                    except RuntimeError:
+                        self.publish_camera_preview(image, msg, "no tag / paper found")
+                        return
 
             self.frame_count += 1
             stats = result["stats"]
@@ -793,18 +1184,34 @@ def run_ros_mode(args, dictionary, parameters):
                 rclpy.shutdown()
                 return
 
-            annotated = draw_canonical(
-                result["canvas"],
-                result["hits"],
-                stats,
-                args.marker_size,
-                args.extent,
-                result["width"],
-            )
+            if stats["count"] == 0:
+                # 没有检测到点迹：保持输出原相机画面（方便对准/补拍），不发纸面俯视图。
+                self.stats_pub.publish(String(data=json.dumps(stats, ensure_ascii=False)))
+                self.publish_camera_preview(image, msg, "no dots detected")
+                return
+            if mode == "dots":
+                annotated = draw_paper(
+                    result["canvas"],
+                    result["hits"],
+                    stats,
+                    result.get("paper_w_mm", args.paper_width_mm),
+                    result.get("paper_h_mm", args.paper_height_mm),
+                    args.paper_px_per_mm,
+                )
+            else:
+                annotated = draw_canonical(
+                    result["canvas"],
+                    result["hits"],
+                    stats,
+                    args.marker_size,
+                    args.extent,
+                    result["width"],
+                )
 
+            frame_id = "paper" if mode == "dots" else "tag"
             out = Image()
             out.header.stamp = msg.header.stamp
-            out.header.frame_id = "tag"
+            out.header.frame_id = frame_id
             out.height = annotated.shape[0]
             out.width = annotated.shape[1]
             out.encoding = "bgr8"
@@ -823,7 +1230,7 @@ def run_ros_mode(args, dictionary, parameters):
                 if ok:
                     compressed = CompressedImage()
                     compressed.header.stamp = msg.header.stamp
-                    compressed.header.frame_id = "tag"
+                    compressed.header.frame_id = frame_id
                     compressed.format = "jpeg"
                     compressed.data = encoded.tobytes()
                     self.compressed_pub.publish(compressed)
@@ -832,8 +1239,9 @@ def run_ros_mode(args, dictionary, parameters):
 
             if self.frame_count % max(args.print_every, 1) == 0:
                 ellipse = stats["ellipse"]
+                mode_tag = "[纸面点迹] " if mode == "dots" else ""
                 print(
-                    f"hits={stats['count']} "
+                    f"{mode_tag}hits={stats['count']} "
                     f"mean=({stats['mean_mm'][0]:+.1f},{stats['mean_mm'][1]:+.1f})mm "
                     f"std=({stats['std_mm'][0]:.1f},{stats['std_mm'][1]:.1f})mm "
                     f"var=({stats['var_mm2'][0]:.0f},{stats['var_mm2'][1]:.0f})mm^2 "
@@ -841,9 +1249,6 @@ def run_ros_mode(args, dictionary, parameters):
                     f"{ellipse['angle_deg']:+.0f}deg"
                 )
 
-            if args.max_frames and self.frame_count >= args.max_frames:
-                self.get_logger().info("达到 --max-frames，退出。")
-                rclpy.shutdown()
 
     rclpy.init()
     node = TagImpactNode()
@@ -919,6 +1324,35 @@ def build_arg_parser():
         dest="fallback",
         action="store_false",
         help="关闭「标签外框回退定位」（ArUco 解码失败时不再尝试按外框找标签）",
+    )
+    parser.add_argument(
+        "--dots-only",
+        action="store_true",
+        help="点迹模式：画面里没有 ArUco 图案、只有复写纸点迹；用纸面四角建立坐标系",
+    )
+    parser.add_argument(
+        "--paper-width-mm", type=float, default=210.0,
+        help="点迹模式的纸面宽度（mm），A4 纵向 = 210",
+    )
+    parser.add_argument(
+        "--paper-height-mm", type=float, default=297.0,
+        help="点迹模式的纸面高度（mm），A4 纵向 = 297（横放时改成 297/210）",
+    )
+    parser.add_argument(
+        "--paper-px-per-mm", type=float, default=4.0,
+        help="点迹模式俯视图分辨率（像素/mm）",
+    )
+    parser.add_argument(
+        "--paper-margin-mm", type=float, default=3.0,
+        help="点迹模式统计时忽略纸面边缘多少毫米",
+    )
+    parser.add_argument(
+        "--paper-corners", type=float, nargs=8,
+        help="手动指定纸面四角（8 个数字：x1 y1 x2 y2 x3 y3 x4 y4，任意顺序）",
+    )
+    parser.add_argument(
+        "--paper-orientation", choices=["auto", "portrait", "landscape"], default="auto",
+        help="点迹模式纸面方向：auto=按照片自动判断（默认，避免画面被拉细长）；portrait/landscape=强制",
     )
     parser.add_argument(
         "--fallback-min-score",

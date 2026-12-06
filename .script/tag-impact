@@ -7,6 +7,8 @@
 #
 # 常用参数:
 #   --marker-size 0.12     标签黑边实测边长（米）；A4 打印 12cm 标签 = 0.12
+#   --dots-only            画面里只有复写纸点迹、没有 ArUco 图案时使用（用纸面四角建立坐标系）
+#   --paper-corners "x1 y1 x2 y2 x3 y3 x4 y4"  点迹模式下手动给纸面四角
 #   --reference 干净.jpg   参考模式：与射击前拍的干净标签做差找印记
 #   --json out.json --csv out.csv   结构化输出
 #   --help                 查看全部参数
