@@ -409,6 +409,29 @@ def analyze_dots_only(image, args, reference=None):
     working = maybe_undistort(image, args)
     corners = parse_paper_corners(args.paper_corners) if args.paper_corners else find_paper_quad(working)
     if corners is None:
+        # 整张纸正好占满画面（纸边不可见）时，直接把整幅画面当成一张纸；
+        # 用长宽比判断，避免把随便一张照片强行当成纸。
+        frame_h, frame_w = working.shape[:2]
+        short_mm = min(float(args.paper_width_mm), float(args.paper_height_mm))
+        long_mm = max(float(args.paper_width_mm), float(args.paper_height_mm))
+        if frame_h > 0 and frame_w > 0:
+            frame_ratio = min(frame_w, frame_h) / float(max(frame_w, frame_h))
+            paper_ratio = short_mm / long_mm
+            if abs(frame_ratio - paper_ratio) / paper_ratio <= 0.08:
+                corners = np.array(
+                    [
+                        [0.0, 0.0],
+                        [float(frame_w - 1), 0.0],
+                        [float(frame_w - 1), float(frame_h - 1)],
+                        [0.0, float(frame_h - 1)],
+                    ],
+                    dtype=np.float32,
+                )
+                print(
+                    "  [整幅] 没有找到纸面四角，画面长宽比≈纸面比例，"
+                    f"按整幅画面=一张 {int(short_mm)}x{int(long_mm)}mm 纸处理。"
+                )
+    if corners is None:
         raise RuntimeError(
             "点迹模式：没有找到纸面四边形。请把整张纸拍进画面（背景要有对比），"
             "或用 --paper-corners \"x1,y1,x2,y2,x3,y3,x4,y4\" 手动给出纸面四角。"
@@ -1048,11 +1071,12 @@ def run_file_mode(args, dictionary, parameters):
         try:
             result = analyze(image, args, dictionary, parameters, reference)
         except RuntimeError as exc:
-            raise SystemExit(
-                str(exc)
-                + "\n提示：如果照片里只有复写纸点迹（没有 ArUco 标签图案），"
-                "请加 --dots-only 使用点迹模式。"
-            ) from exc
+            # 照片里没有 ArUco 标签时，与 ROS 实时模式一致：自动尝试「纸面点迹」模式。
+            try:
+                result = analyze_dots_only(image, args, reference)
+                print("没有找到 ArUco 标签，已切换到「纸面点迹」模式（用纸面建立坐标系）。")
+            except RuntimeError as dots_exc:
+                raise SystemExit(str(exc) + "\n" + str(dots_exc)) from exc
     print_report(result["stats"], result["hits"], args.marker_size)
     write_outputs(result, args, os.path.splitext(args.image)[0])
 
@@ -1267,7 +1291,12 @@ def build_arg_parser():
         description="复写纸印记（视觉标签弹着点）均值/方差统计",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--image", help="标签照片路径（文件模式）")
+    parser.add_argument(
+        "image_file",
+        nargs="?",
+        help="照片路径（文件模式，等价于 --image；推荐写法：tag-impact 照片.jpg）",
+    )
+    parser.add_argument("--image", dest="image", help="标签照片路径（文件模式，等价于位置参数）")
     parser.add_argument("--topic", help="相机图像话题（ROS 实时模式，如 /camera/image_raw）")
     parser.add_argument("--reference", help="干净标签照片（参考模式：与它做差找印记）")
     parser.add_argument(
@@ -1410,8 +1439,13 @@ def main():
     parser = build_arg_parser()
     args = parser.parse_args()
 
+    # 位置参数优先：tag-impact 照片.jpg 与 tag-impact --image 照片.jpg 等价
+    if args.image is None and args.image_file:
+        args.image = args.image_file
+    if args.image_file and args.image_file != args.image:
+        parser.error("位置参数照片与 --image 不能同时给（二者等价）")
     if not args.image and not args.topic:
-        parser.error("需要 --image（文件模式）或 --topic（ROS 实时模式）之一")
+        parser.error("需要照片路径（文件模式）或 --topic（ROS 实时模式）之一")
 
     dictionary = make_dictionary(args.dictionary)
     parameters = make_detector_parameters()

@@ -18,9 +18,12 @@
 #   <照片>_impact_orig.jpg  原图视角标注
 #
 # 说明:
+#   - 照片里识别不到 ArUco 标签时，会自动尝试「纸面点迹」模式（整幅即整张纸也支持）；
+#     想强制点迹模式加 --dots-only，手动给纸面四角用 --paper-corners。
+#   - 位置参数与 --image 等价：tag-impact 照片.jpg == tag-impact --image 照片.jpg。
 #   - 印记落在标签黑色格子上时无法与印刷图案区分，会计不进统计；
 #     想连黑格上的印记一起统计，使用 --reference（干净照片）做差分。
-#   - 均值/方差都在标签坐标系里（x 向右、y 向上、原点=标签中心、单位 mm）。
+#   - 均值/方差都在标签/纸面坐标系里（x 向右、y 向上、原点=中心、单位 mm）。
 source ~/env_setup.bash
 ROOT="${RMCS_PATH:-/workspaces/RMCS}"
 exec python3 "${ROOT}/rmcs_ws/src/rmcs_camera_preview/scripts/tag_impact_stats.py" "$@"
