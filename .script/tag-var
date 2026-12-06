@@ -1,0 +1,28 @@
+#!/bin/bash
+# 复写纸点迹方差（文件模式）：计算照片里复写纸点迹的均值/方差，只认点迹，不识别 ArUco 标签。
+#
+# 用法:
+#   tag-var <照片.jpg> [更多参数]
+#
+# 说明:
+#   - 照片里只有复写纸点迹（常见：标签背面）即可；整张纸占满画面也可以——
+#     找不到纸边时按长宽比自动把整幅画面当作一张 A4 纸处理（终端打印 [整幅]）。
+#   - 印记落在标签黑色格子上无法与印刷图案区分，会计不进统计；
+#     想连黑格上的印记一起统计，用 --reference（射击前的干净照片）做差分。
+#   - 均值/方差都在纸面坐标系（x 向右、y 向上、原点=纸面中心、单位 mm），
+#     方差为无偏估计（除以 n-1）。
+#
+# 常用参数:
+#   --paper-orientation auto|portrait|landscape   纸面横/竖放（默认 auto 自动判断）
+#   --paper-corners "x1 y1 x2 y2 x3 y3 x4 y4"     手动给纸面四角（自动检测失败时）
+#   --paper-width-mm / --paper-height-mm          纸面实际尺寸（默认 A4 210x297）
+#   --paper-px-per-mm                             俯视图分辨率（默认 4 像素/mm）
+#   --json out.json --csv out.csv                 结构化输出（csv 每发一行）
+#   --help                                        查看全部参数
+#
+# 输出:
+#   <照片>_impact.jpg       纸面俯视图（点迹编号 / 均值十字 / 1σ 椭圆）
+#   <照片>_impact_orig.jpg  原图视角标注
+source ~/env_setup.bash
+ROOT="${RMCS_PATH:-/workspaces/RMCS}"
+exec python3 "${ROOT}/rmcs_ws/src/rmcs_camera_preview/scripts/tag_impact_stats.py" "$@" --dots-only

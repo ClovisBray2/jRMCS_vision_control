@@ -401,14 +401,17 @@ def draw_paper(canvas, hits, stats, paper_w_mm, paper_h_mm, px_per_mm):
     return image
 
 
-def analyze_dots_only(image, args, reference=None):
+def analyze_dots_only(image, args, reference=None, full_frame_fallback=False):
     """点迹模式：用纸面四边形建立物理坐标系，再检测复写纸点迹并统计。
 
     reference 为 (reference_image, reference_corner) 时走差分模式（需要干净照片）。
+    full_frame_fallback=True 时（仅文件模式），找不到纸面四角且画面长宽比≈纸面比例，
+    就把整幅画面当作整张纸处理（照片/截图里纸占满画面的情况）。
+    实时模式保持 False：从相机画面里找纸面边，找不到就显示原画面，避免把整幅画面误当作纸。
     """
     working = maybe_undistort(image, args)
     corners = parse_paper_corners(args.paper_corners) if args.paper_corners else find_paper_quad(working)
-    if corners is None:
+    if corners is None and full_frame_fallback:
         # 整张纸正好占满画面（纸边不可见）时，直接把整幅画面当成一张纸；
         # 用长宽比判断，避免把随便一张照片强行当成纸。
         frame_h, frame_w = working.shape[:2]
@@ -1064,16 +1067,16 @@ def run_file_mode(args, dictionary, parameters):
     reference = load_reference(args, dictionary, parameters)
     if args.dots_only:
         try:
-            result = analyze_dots_only(image, args, reference)
+            result = analyze_dots_only(image, args, reference, full_frame_fallback=True)
         except RuntimeError as exc:
             raise SystemExit(str(exc)) from exc
     else:
         try:
             result = analyze(image, args, dictionary, parameters, reference)
         except RuntimeError as exc:
-            # 照片里没有 ArUco 标签时，与 ROS 实时模式一致：自动尝试「纸面点迹」模式。
+            # 照片里没有 ArUco 标签时，自动尝试「纸面点迹」模式（文件模式支持整幅即整张纸）。
             try:
-                result = analyze_dots_only(image, args, reference)
+                result = analyze_dots_only(image, args, reference, full_frame_fallback=True)
                 print("没有找到 ArUco 标签，已切换到「纸面点迹」模式（用纸面建立坐标系）。")
             except RuntimeError as dots_exc:
                 raise SystemExit(str(exc) + "\n" + str(dots_exc)) from exc
@@ -1085,6 +1088,7 @@ def run_ros_mode(args, dictionary, parameters):
     import rclpy
     from rclpy.node import Node
     from rclpy.qos import QoSProfile, ReliabilityPolicy
+    from rclpy.executors import ExternalShutdownException
     from sensor_msgs.msg import CompressedImage, Image
     from std_msgs.msg import String
 
@@ -1178,7 +1182,8 @@ def run_ros_mode(args, dictionary, parameters):
                 try:
                     result = analyze_dots_only(image.copy(), args, reference)
                 except RuntimeError:
-                    self.publish_camera_preview(image, msg, "no tag / paper found")
+                    # 点迹模式（tag-var-live / launch 自动统计）：找不到纸面时显示原相机画面，不识别标签。
+                    self.publish_camera_preview(image, msg, "no paper found")
                     return
                 mode = "dots"
             else:
@@ -1278,7 +1283,8 @@ def run_ros_mode(args, dictionary, parameters):
     node = TagImpactNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
+        # Ctrl+C（SIGINT）或 timeout/launch 停止（SIGTERM→ExternalShutdownException）都安静退出
         pass
     finally:
         node.destroy_node()
@@ -1294,7 +1300,7 @@ def build_arg_parser():
     parser.add_argument(
         "image_file",
         nargs="?",
-        help="照片路径（文件模式，等价于 --image；推荐写法：tag-impact 照片.jpg）",
+        help="照片路径（文件模式，等价于 --image；推荐写法：tag-var 照片.jpg，或直接 --image 照片.jpg）",
     )
     parser.add_argument("--image", dest="image", help="标签照片路径（文件模式，等价于位置参数）")
     parser.add_argument("--topic", help="相机图像话题（ROS 实时模式，如 /camera/image_raw）")
@@ -1439,7 +1445,7 @@ def main():
     parser = build_arg_parser()
     args = parser.parse_args()
 
-    # 位置参数优先：tag-impact 照片.jpg 与 tag-impact --image 照片.jpg 等价
+    # 位置参数优先：tag-var 照片.jpg 与 tag-var --image 照片.jpg 等价
     if args.image is None and args.image_file:
         args.image = args.image_file
     if args.image_file and args.image_file != args.image:
