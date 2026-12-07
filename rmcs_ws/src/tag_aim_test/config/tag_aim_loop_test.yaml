@@ -1,0 +1,48 @@
+# 标签瞄准闭环测试专用配置（无真车 / 无相机 / 无板卡）。
+#
+# 只加载三个组件：
+#   rmcs_test::MockTfComponent   -> 静态 /tf（PitchLink -> CameraLink / MuzzleLink / OdomImu）
+#   rmcs::TagAimComponent        -> 订阅 /tag_aim_test/markers，算 /tag_aim/control_direction
+#   rmcs_test::AimBridgeComponent-> 把 /tag_aim/* 内部接口转成 ROS 话题，供测试脚本校验
+#
+# 运行方式（不用 launch-rmcs）：
+#   ros2 run rmcs_executor rmcs_executor --ros-args \
+#       --params-file <源码目录>/rmcs_ws/src/tag_aim_test/config/tag_aim_loop_test.yaml
+# 或者直接用一键脚本：tag-aim-test（会带起合成相机、tag_detect 和校验脚本）。
+#
+# 注意：所有话题都放在 /tag_aim_test/ 前缀下，避免和真实系统（tag-test/dual-sentry-tag-test）打架。
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_test::MockTfComponent -> tag_aim_test_tf
+      - rmcs::TagAimComponent -> tag_aim
+      - rmcs_test::AimBridgeComponent -> tag_aim_test_bridge
+
+# 静态 TF：相机与枪口在 pitch（云台）坐标系下的安装位置。
+# 默认值与 rmcs_core/src/hardware/dual_sentry.cpp 一致；要测别的车就改这里。
+tag_aim_test_tf:
+  ros__parameters:
+    camera_translation: [0.084, 0.0, 0.048]
+    muzzle_translation: [0.0, 0.0, 0.0]
+
+# 标签瞄准组件：测试时关掉平滑/死区，让输出方向 = 当帧原始方向，方便逐步比对。
+tag_aim:
+  ros__parameters:
+    markers_topic: /tag_aim_test/markers
+    target_id: 0
+    min_distance: 0.2
+    max_distance: 8.0
+    smoothing: 1.0
+    deadband_deg: 0.0
+    release_timeout: 0.5
+    publish_marker: false
+    marker_topic: /tag_aim_test/marker
+    optical_frame: camera
+
+# 桥接组件：内部接口 -> ROS 话题（测试脚本订阅这些）。
+tag_aim_test_bridge:
+  ros__parameters:
+    should_control_topic: /tag_aim_test/should_control
+    direction_topic: /tag_aim_test/control_direction
+    publish_rate: 20.0

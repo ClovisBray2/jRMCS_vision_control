@@ -1,0 +1,8 @@
+<library path="tag_aim_test_component">
+  <class type="rmcs_test::MockTfComponent" base_class_type="rmcs_executor::Component">
+    <description>Static TF (PitchLink -> CameraLink / MuzzleLink / OdomImu) for hardware-free tag-aim closed-loop tests.</description>
+  </class>
+  <class type="rmcs_test::AimBridgeComponent" base_class_type="rmcs_executor::Component">
+    <description>Republishes rmcs::TagAimComponent internal interfaces to ROS topics for closed-loop verification.</description>
+  </class>
+</library>
