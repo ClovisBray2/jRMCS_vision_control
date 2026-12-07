@@ -57,14 +57,14 @@ mini_infantry1_hardware:
       enabled: true  # 左上拨杆 S2 在下档且遥控允许输出时运行空载 M2006，其余档位输出零转矩。
       # 须与 C610 实物设置一致。ID 5 使用 0x205 反馈，第二块板的 CAN1 上须由 C610 独占。
       can_id: 5
-      target_speed_rpm: 100.0  # 减速箱输出轴目标转速，单位 rpm，填正数。
+      target_speed_rpm: 150.0 # 减速箱输出轴目标转速，单位 rpm，填正数。
       reversed: false  # 改为 true 反转。
-      torque_limit_nm: 0.3  # 速度 PID 的双向输出轴转矩指令上限，单位 N·m。
+      torque_limit_nm: 1.2  # 速度 PID 的双向输出轴转矩指令上限，单位 N·m。
 
       # 速度误差单位为 rad/s，PID 输出转矩指令。
       speed_pid:
-        kp: 0.05
-        ki: 0.0002
+        kp: 0.1
+        ki: 0.0
         kd: 0.0
         integral_min: -1000.0
         integral_max: 1000.0

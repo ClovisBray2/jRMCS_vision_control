@@ -25,6 +25,7 @@
 
 #include "controller/pid/pid_calculator.hpp"
 #include "filter/low_pass_filter.hpp"
+#include "hardware/camera_tag_follow.hpp"
 #include "hardware/device/bmi088_ekf.hpp"
 #include "hardware/device/board_clock_lifter.hpp"
 #include "hardware/device/can_packet.hpp"
@@ -125,6 +126,10 @@ public:
                 m2006_distance_gate_.emplace(*this, distance_topic);
         }
 
+        const auto tag_topic = get_parameter_or("camera_tag_follow.markers_topic", std::string{});
+        if (!tag_topic.empty())
+            camera_tag_follow_.emplace(*this, tag_topic);
+
         if (board_mode_ != BoardMode::kBoard1 && get_parameter_or("chassis.enabled", false)) {
             if (serial_2.empty())
                 throw std::invalid_argument("chassis.enabled requires motor_2.board_serial");
@@ -147,7 +152,13 @@ public:
     }
 
     void update() override {
-        const auto input = (board_2_ ? board_2_ : board_1_)->read_commands();
+        auto input = (board_2_ ? board_2_ : board_1_)->read_commands();
+        const auto tracking = camera_tag_follow_ && input.yaw ? camera_tag_follow_->command()
+                                                              : std::nullopt;
+        if (tracking) {
+            input.pitch = tracking->pitch;
+            input.yaw = tracking->yaw;
+        }
         const auto& yaw_motor = motor_2_.motor();
         std::optional<double> body_yaw_rate;
         if (chassis_rotation_enabled()) {
@@ -758,6 +769,7 @@ private:
     MotorControl motor_2_;
     std::optional<MotorControl> motor_m2006_;
     std::optional<TagDistanceGate> m2006_distance_gate_;
+    std::optional<CameraTagFollow> camera_tag_follow_;
     std::optional<Chassis> chassis_;
     std::unique_ptr<CanBoard> board_1_;
     std::unique_ptr<CanBoard> board_2_;
