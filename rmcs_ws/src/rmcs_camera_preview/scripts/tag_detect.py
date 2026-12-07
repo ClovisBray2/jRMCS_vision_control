@@ -146,6 +146,9 @@ class TagDetect(Node):
         super().__init__("tag_detect")
 
         self.declare_parameter("image_topic", "/camera/image_raw")
+        # 图像订阅 QoS：默认 best_effort（兼容 /autoaim/annotated_image 这类发布者）；
+        # 闭环测试用合成相机是 reliable 发布，可传 image_reliability:=reliable 全速率接收。
+        self.declare_parameter("image_reliability", "best_effort")
         self.declare_parameter("dictionary", "DICT_4X4_50")
         self.declare_parameter("marker_size", 0.1)
         self.declare_parameter("max_rate", 10.0)
@@ -209,9 +212,14 @@ class TagDetect(Node):
         )
         self.last_compressed_time = 0.0
 
-        # 图像订阅用 BEST_EFFORT：既兼容 camera_preview 的 reliable 发布者，
+        # 图像订阅 QoS：默认 BEST_EFFORT——既兼容 camera_preview 的 reliable 发布者，
         # 也兼容 /autoaim/annotated_image 这类 best_effort 发布者（可靠订阅者会收不到后者）。
-        self.sub = self.create_subscription(Image, self.image_topic, self.on_image, best_effort)
+        # image_reliability:=reliable 时改用 RELIABLE（闭环测试用，大图在 BEST_EFFORT 下容易丢帧）。
+        if str(self.get_parameter("image_reliability").value).lower() == "reliable":
+            image_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
+        else:
+            image_qos = best_effort
+        self.sub = self.create_subscription(Image, self.image_topic, self.on_image, image_qos)
         self.tf = TransformBroadcaster(self)
 
         self.last_process_time = 0.0

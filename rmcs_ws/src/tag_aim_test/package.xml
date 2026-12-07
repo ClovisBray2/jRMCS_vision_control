@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>tag_aim_test</name>
+  <version>0.1.0</version>
+  <description>标签瞄准闭环测试：合成相机（无真车/相机/板卡）驱动 tag_detect → TagAimComponent，校验检测位姿与瞄准方向。</description>
+  <maintainer email="dev@example.com">jRMCS vision</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>pluginlib</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>rmcs_executor</depend>
+  <depend>rmcs_description</depend>
+  <depend>fast_tf</depend>
+
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>python3-opencv</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
