@@ -1,0 +1,17 @@
+#!/bin/bash
+# 相机时间戳闭环测试（只测图像发布→接收的时间轴，不做识别，不需要 executor/云台/板卡）。
+#
+# 用法:
+#   tag-cam-loop                          # 自闭环：本进程发布+订阅合成帧（不需要相机）
+#   tag-cam-loop --camera /camera/image_raw   # 相机闭环：订阅真实相机话题，没出画面直接报错
+#   tag-cam-loop --fps 30 --duration 10   # 自闭环参数（帧率/时长/阈值见 --help）
+#
+# 检查项（全部只看时间戳）:
+#   收到帧数/实际帧率、帧间隔抖动、最大帧间隔（断流/丢帧）、
+#   时间戳是否单调递增（乱序=中间件问题）、端到端延迟（接收时刻 − header.stamp）。
+#
+# 相机闭环要求真实相机在出图（例如先 set-robot tag-test && launch-rmcs）；
+# 若相机没连接/没出图，5 秒内收不到首帧会直接打印错误并以退出码 1 结束。
+source ~/env_setup.bash
+ROOT="${RMCS_PATH:-/workspaces/RMCS}"
+exec python3 "${ROOT}/rmcs_ws/src/tag_aim_test/scripts/cam_loop_test.py" "$@"

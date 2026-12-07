@@ -40,6 +40,13 @@ if ! ros2 pkg prefix tag_aim_test >/dev/null 2>&1; then
     exit 1
 fi
 
+# 先清掉上一次测试可能残留的 executor（只杀使用本测试配置的进程，不误伤真实系统；
+#  之前 kill 只杀了 `ros2 run` 外壳，真正的 rmcs_executor 子进程会一直留着）
+for pid in $(pgrep -f "[p]arams-file.*tag_aim_loop_test\.yaml" 2>/dev/null); do
+    [ "$pid" != "$$" ] && kill "$pid" 2>/dev/null
+done
+sleep 0.5
+
 if [ -z "${TAG_AIM_TEST_SKIP_GUARD:-}" ] && pgrep -f "[r]mcs_executor" >/dev/null 2>&1; then
     echo "警告：检测到 rmcs_executor 正在运行（launch-rmcs？）。"
     echo "      闭环测试需要独占节点名与话题；若继续可能互相干扰。"
@@ -50,14 +57,21 @@ fi
 cleanup() {
     [ -n "${CAM_PID:-}" ] && kill "$CAM_PID" 2>/dev/null
     [ -n "${DET_PID:-}" ] && kill "$DET_PID" 2>/dev/null
-    [ -n "${EXEC_PID:-}" ] && kill "$EXEC_PID" 2>/dev/null
+    if [ -n "${EXEC_PID:-}" ]; then
+        kill -TERM -- "-$EXEC_PID" 2>/dev/null || kill "$EXEC_PID" 2>/dev/null
+    fi
+    sleep 0.3
+    # 兜底：结束任何还在跑本测试配置的 executor（不影响真实系统）
+    for pid in $(pgrep -f "[p]arams-file.*tag_aim_loop_test\.yaml" 2>/dev/null); do
+        [ "$pid" != "$$" ] && kill -KILL "$pid" 2>/dev/null
+    done
     wait 2>/dev/null
     return 0
 }
 trap cleanup EXIT INT TERM
 
 echo "== 1/4 启动 rmcs_executor（静态 TF + TagAimComponent）=="
-ros2 run rmcs_executor rmcs_executor --ros-args \
+setsid ros2 run rmcs_executor rmcs_executor --ros-args \
     --params-file "$CONFIG" > /tmp/tag_aim_test_executor.log 2>&1 &
 EXEC_PID=$!
 sleep 3

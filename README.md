@@ -27,6 +27,8 @@ main-jrmcs分支为本项目的主分支与默认分支，main分支保留用作
   以及 `ros2 topic echo /tag_impact/stats` 的 JSON 读法。
 - 标签瞄准闭环测试：`tag-aim-test`（一键跑合成相机 → 真实识别 → 真实 TagAimComponent，
   校验位置/距离/瞄准方向误差），详见 [tag_aim_test/README.md](rmcs_ws/src/tag_aim_test/README.md)。
+- 相机时间戳闭环测试：`tag-cam-loop`（发布→接收的时间轴检查，不需要识别；`--camera /camera/image_raw`
+  可直接检查相机有没有出图、帧率/延迟是否正常，相机未连接会报错退出）。
 
 相机/标签链路的细节（端口约定、Foxglove 低延迟画面、帧率优化）见
 [rmcs_camera_preview/README.md](rmcs_ws/src/rmcs_camera_preview/README.md)。

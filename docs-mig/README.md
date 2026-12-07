@@ -224,6 +224,7 @@ docs-mig/
 | `.script/tag-aim` | **新增** | 车上启动标签识别（提示 rmcs_executor 是否在跑） |
 | `rmcs_ws/src/tag_aim_test/` | **新增** | 标签瞄准闭环测试包：mock_camera 合成画面 + 静态 TF/桥接 C++ 组件 + 校验脚本（无真车/相机/板卡） |
 | `.script/tag-aim-test` | **新增** | 一键闭环测试入口（合成相机 → tag_detect → TagAimComponent → PASS/FAIL） |
+| `.script/tag-cam-loop` | **新增** | 相机时间戳闭环测试（只测发布→接收时间轴；`--camera` 无相机时报错退出） |
 | `.script/tag-var` | **新增** | 复写纸点迹方差统计入口（文件模式，强制点迹、不识别标签） |
 | `.script/tag-var-live` | **新增** | 车上实时点迹方差统计入口（固定 `--topic /camera/image_raw`，支持 `--once`，不识别标签） |
 | `.script/tag-detect` / `.script/tag-aim` | 改 | 支持 `[marker_size] [compressed_fps] [max_rate]` 参数（压缩图帧率/识别帧率可调）；`-X faulthandler` 便于定位底层崩溃 |
