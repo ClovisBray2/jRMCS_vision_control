@@ -1,0 +1,17 @@
+#!/bin/bash
+# 相机时间戳闭环检测（camera-loop-test）。
+#
+# 只订阅相机图像话题、只看时间戳，不做识别、不需要 executor/板卡：
+#   - 收不到画面（5 秒，可调）→ 直接报错退出；
+#   - 检查帧率 / 帧间隔抖动 / 最大帧间隔 / 时间戳单调性 / 端到端延迟。
+#
+# 用法:
+#   camera-loop-test
+#   camera-loop-test --duration 10
+#   camera-loop-test --min-fps 5            # USB2 相机帧率低时放宽
+#   camera-loop-test --topic /camera/image_raw --timeout 8
+#
+# 前置: 另开终端 set-robot <配置> && launch-rmcs（相机在出图）。
+source ~/env_setup.bash
+ROOT="${RMCS_PATH:-/workspaces/RMCS}"
+exec python3 "${ROOT}/rmcs_ws/src/closed_loop_test/scripts/camera_loop_test.py" "$@"

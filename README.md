@@ -25,10 +25,10 @@ main-jrmcs分支为本项目的主分支与默认分支，main分支保留用作
 - [复写纸统计：如何在终端日志里输出均值方差](docs/zh-cn/复写纸统计-终端输出均值方差.md)
   —— 用 `tag-var` / `tag-var-live` 计算复写纸点迹的均值、方差、协方差与 1σ 椭圆，
   以及 `ros2 topic echo /tag_impact/stats` 的 JSON 读法。
-- 标签瞄准闭环测试：`tag-aim-test`（一键跑合成相机 → 真实识别 → 真实 TagAimComponent，
-  校验位置/距离/瞄准方向误差），详见 [tag_aim_test/README.md](rmcs_ws/src/tag_aim_test/README.md)。
-- 相机时间戳闭环测试：`tag-cam-loop`（发布→接收的时间轴检查，不需要识别；`--camera /camera/image_raw`
-  可直接检查相机有没有出图、帧率/延迟是否正常，相机未连接会报错退出）。
+- 闭环时间检测（无识别、只看时间戳）：
+  - `camera-loop-test`：相机时间戳闭环（帧率/帧间隔/延迟/乱序；相机没画面直接报错）；
+  - `full-loop-test`：整体闭环（C 板 + rmcs_executor + 相机全部在线才继续；硬件缺失直接报错停止）。
+  详见 [closed_loop_test/README.md](rmcs_ws/src/closed_loop_test/README.md)。
 
 相机/标签链路的细节（端口约定、Foxglove 低延迟画面、帧率优化）见
 [rmcs_camera_preview/README.md](rmcs_ws/src/rmcs_camera_preview/README.md)。

@@ -222,9 +222,9 @@ docs-mig/
 | `rmcs_ws/src/rmcs_core/src/controller/gimbal/simple_gimbal_controller.cpp` | 改 | 新增可选输入 `/tag_aim/should_control`、`/tag_aim/control_direction`，标签瞄准优先于装甲板自瞄；新增参数 `tag_aim_requires_remote`（默认 false） |
 | `rmcs_ws/src/rmcs_bringup/config/dual-sentry.yaml` | 改 | 新增 `rmcs::TagAimComponent -> tag_aim` 与 `tag_aim:` 参数块；`camera_preview.preview_fps` 15→30（标签瞄准刷新率）；`gimbal_controller.tag_aim_requires_remote: false` |
 | `.script/tag-aim` | **新增** | 车上启动标签识别（提示 rmcs_executor 是否在跑） |
-| `rmcs_ws/src/tag_aim_test/` | **新增** | 标签瞄准闭环测试包：mock_camera 合成画面 + 静态 TF/桥接 C++ 组件 + 校验脚本（无真车/相机/板卡） |
-| `.script/tag-aim-test` | **新增** | 一键闭环测试入口（合成相机 → tag_detect → TagAimComponent → PASS/FAIL） |
-| `.script/tag-cam-loop` | **新增** | 相机时间戳闭环测试（只测发布→接收时间轴；`--camera` 无相机时报错退出） |
+| `rmcs_ws/src/closed_loop_test/` | **新增** | 闭环时间检测（无识别）：camera-loop-test 相机时间戳闭环、full-loop-test 含 C 板/executor 的整体闭环，硬件缺失直接报错 |
+| `.script/camera-loop-test` | **新增** | 相机时间戳闭环检测入口 |
+| `.script/full-loop-test` | **新增** | 整体闭环时间检测入口（C 板序列号 + executor + 相机） |
 | `.script/tag-var` | **新增** | 复写纸点迹方差统计入口（文件模式，强制点迹、不识别标签） |
 | `.script/tag-var-live` | **新增** | 车上实时点迹方差统计入口（固定 `--topic /camera/image_raw`，支持 `--once`，不识别标签） |
 | `.script/tag-detect` / `.script/tag-aim` | 改 | 支持 `[marker_size] [compressed_fps] [max_rate]` 参数（压缩图帧率/识别帧率可调）；`-X faulthandler` 便于定位底层崩溃 |
