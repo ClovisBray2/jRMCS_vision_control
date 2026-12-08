@@ -1,3 +1,7 @@
+#include <cmath>
+#include <numbers>
+#include <stdexcept>
+
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -32,6 +36,14 @@ public:
 
         get_parameter("output_min", pid_calculator_.output_min);
         get_parameter("output_max", pid_calculator_.output_max);
+        if (has_parameter("output_limit_rpm")) {
+            const double rpm = get_parameter("output_limit_rpm").as_double();
+            if (!std::isfinite(rpm) || rpm <= 0.0)
+                throw std::invalid_argument("output_limit_rpm must be finite and positive");
+            const double limit = rpm * (2.0 * std::numbers::pi / 60.0);
+            pid_calculator_.output_min = -limit;
+            pid_calculator_.output_max = limit;
+        }
     }
 
     void update() override {

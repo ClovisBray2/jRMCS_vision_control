@@ -23,9 +23,12 @@ class TwoAxisGimbalSolver {
     };
 
 public:
-    TwoAxisGimbalSolver(rmcs_executor::Component& component, double upper_limit, double lower_limit)
+    TwoAxisGimbalSolver(
+        rmcs_executor::Component& component, double upper_limit, double lower_limit,
+        bool pitch_limits_enabled = true)
         : upper_limit_(std::cos(upper_limit), -std::sin(upper_limit))
-        , lower_limit_(std::cos(lower_limit), -std::sin(lower_limit)) {
+        , lower_limit_(std::cos(lower_limit), -std::sin(lower_limit))
+        , pitch_limits_enabled_(pitch_limits_enabled) {
 
         component.register_input("/tf", tf_);
     }
@@ -75,9 +78,13 @@ public:
 
     class SetControlShift : public Operation {
     public:
-        SetControlShift(double yaw_shift, double pitch_shift)
+        SetControlShift(
+            double yaw_shift, double pitch_shift, double yaw_tracking_limit = std::numbers::pi,
+            double pitch_tracking_limit = std::numbers::pi)
             : yaw_shift_(yaw_shift)
-            , pitch_shift_(pitch_shift) {}
+            , pitch_shift_(pitch_shift)
+            , yaw_tracking_limit_(yaw_tracking_limit)
+            , pitch_tracking_limit_(pitch_tracking_limit) {}
 
     private:
         PitchLink::DirectionVector update(TwoAxisGimbalSolver& super) const override {
@@ -90,13 +97,44 @@ public:
                 dir = fast_tf::cast<PitchLink>(super.control_direction_, *super.tf_);
             }
 
-            auto yaw_transform = Eigen::AngleAxisd{yaw_shift_, Eigen::Vector3d::UnitZ()};
-            auto pitch_transform = Eigen::AngleAxisd{pitch_shift_, Eigen::Vector3d::UnitY()};
+            if (yaw_shift_ == 0.0 && pitch_shift_ == 0.0)
+                return dir;
 
+            if (yaw_tracking_limit_ < std::numbers::pi
+                || pitch_tracking_limit_ < std::numbers::pi) {
+                auto [yaw_direction, pitch] = super.pitch_link_to_yaw_link(dir);
+                const auto& [x, y, z] = *yaw_direction;
+                double azimuth = std::atan2(y, x);
+                double elevation = std::atan2(z, std::hypot(x, y));
+                if (yaw_shift_ != 0.0)
+                    azimuth = std::clamp(
+                        azimuth + yaw_shift_, -yaw_tracking_limit_, yaw_tracking_limit_);
+
+                if (pitch_shift_ != 0.0) {
+                    // Keep azimuth defined at every target elevation, even without mechanical
+                    // pitch limits. Limit how far the stick can accumulate ahead of feedback.
+                    constexpr double pole_limit = std::numbers::pi / 2.0 - 1e-6;
+                    const double current_elevation = std::atan2(pitch.y(), pitch.x());
+                    const double lower = std::clamp(
+                        current_elevation - pitch_tracking_limit_, -pole_limit, pole_limit);
+                    const double upper = std::clamp(
+                        current_elevation + pitch_tracking_limit_, -pole_limit, pole_limit);
+                    elevation = std::clamp(elevation - pitch_shift_, lower, upper);
+                }
+
+                const double horizontal = std::cos(elevation);
+                return super.yaw_link_to_pitch_link(
+                    {horizontal * std::cos(azimuth), horizontal * std::sin(azimuth),
+                     std::sin(elevation)},
+                    pitch);
+            }
+
+            const Eigen::AngleAxisd yaw_transform{yaw_shift_, Eigen::Vector3d::UnitZ()};
+            const Eigen::AngleAxisd pitch_transform{pitch_shift_, Eigen::Vector3d::UnitY()};
             return PitchLink::DirectionVector{pitch_transform * (yaw_transform * (*dir))};
         }
 
-        double yaw_shift_, pitch_shift_;
+        double yaw_shift_, pitch_shift_, yaw_tracking_limit_, pitch_tracking_limit_;
     };
 
     struct AngleError {
@@ -112,7 +150,8 @@ public:
 
         auto [control_direction_yaw_link, pitch] = pitch_link_to_yaw_link(control_direction);
 
-        clamp_control_direction(control_direction_yaw_link);
+        if (pitch_limits_enabled_)
+            clamp_control_direction(control_direction_yaw_link);
         if (!control_enabled_)
             return {nan_, nan_};
 
@@ -213,6 +252,7 @@ private:
     static constexpr double nan_ = std::numeric_limits<double>::quiet_NaN();
 
     const Eigen::Vector2d upper_limit_, lower_limit_;
+    const bool pitch_limits_enabled_;
     rmcs_executor::Component::InputInterface<Tf> tf_;
 
     double yaw_cw_min_ = 0.;

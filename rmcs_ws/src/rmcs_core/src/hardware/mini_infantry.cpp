@@ -29,6 +29,7 @@
 #include "hardware/device/dji_motor.hpp"
 #include "hardware/device/dr16.hpp"
 #include "hardware/device/j_supercap.hpp"
+#include "hardware/mini_infantry_gimbal_imu.hpp"
 
 namespace rmcs_core::hardware {
 
@@ -100,9 +101,10 @@ private:
             MiniInfantry& mini_infantry, MiniInfantryCommand& mini_infantry_command,
             std::string_view board_serial = {})
             : tf_(mini_infantry.tf_)
-            , imu_bias_x(static_cast<int16_t>(mini_infantry.get_parameter("imu_bias_x").as_int()))
-            , imu_bias_y(static_cast<int16_t>(mini_infantry.get_parameter("imu_bias_y").as_int()))
-            , imu_bias_z(static_cast<int16_t>(mini_infantry.get_parameter("imu_bias_z").as_int()))
+            , imu_{
+                  static_cast<int16_t>(mini_infantry.get_parameter("imu_bias_x").as_int()),
+                  static_cast<int16_t>(mini_infantry.get_parameter("imu_bias_y").as_int()),
+                  static_cast<int16_t>(mini_infantry.get_parameter("imu_bias_z").as_int())}
             , gimbal_pitch_motor_(mini_infantry, mini_infantry_command, "/gimbal/pitch")
             , gimbal_left_friction_(mini_infantry, mini_infantry_command, "/gimbal/left_friction")
             , gimbal_right_friction_(
@@ -133,25 +135,12 @@ private:
         ~TopBoard() final = default;
 
         void update() {
-            const auto snapshot = imu_.snapshot();
-
-            if (snapshot) {
-                tf_->set_transform<rmcs_description::PitchLink, rmcs_description::OdomImu>(
-                    snapshot->orientation.conjugate());
-                tf_->set_transform<rmcs_description::BaseLink, rmcs_description::RawImu>(
-                    snapshot->orientation);
-            }
+            imu_.update(*tf_, *gimbal_yaw_velocity_imu_, *gimbal_pitch_velocity_imu_);
             fast_tf::rcl::broadcast_all(*tf_);
 
             {
                 const std::lock_guard lock{remote_mutex_};
                 dr16_.update_status();
-            }
-
-            if (snapshot) {
-                *gimbal_yaw_velocity_imu_ = imu_gz_velocity_filter_.update(snapshot->gyro_body.z());
-                *gimbal_pitch_velocity_imu_ =
-                    imu_gy_velocity_filter_.update(snapshot->gyro_body.y());
             }
 
             *debug_pitch_raw_angle_ = gimbal_pitch_motor_.last_raw_angle();
@@ -205,26 +194,18 @@ private:
         }
 
         void accelerometer_receive_callback(const View::ImuAccelerometer& data) override {
-            const auto timestamp = board_clock_lifter_.advance_timebase(data.timestamp_quarter_us);
-            imu_.push_accelerometer_sample(data.x, data.y, data.z, timestamp);
+            imu_.store_accelerometer(data.x, data.y, data.z, data.timestamp_quarter_us);
         }
 
         void gyroscope_receive_callback(const View::ImuGyroscope& data) override {
-            const auto timestamp = board_clock_lifter_.lift_timestamp(data.timestamp_quarter_us);
-            if (!timestamp.has_value())
-                return;
-            imu_.try_update_with_gyroscope_sample(
-                data.x - imu_bias_x, data.y - imu_bias_y, data.z - imu_bias_z, *timestamp);
+            imu_.store_gyroscope(data.x, data.y, data.z, data.timestamp_quarter_us);
         }
 
         OutputInterface<rmcs_description::Tf>& tf_;
 
-        device::Bmi088Ekf imu_{device::Bmi088Ekf::Config{}};
-        device::BoardClockLifter board_clock_lifter_;
+        MiniInfantryGimbalImu imu_;
         std::mutex remote_mutex_;
         device::Dr16 dr16_;
-
-        int16_t imu_bias_x = 0, imu_bias_y = 0, imu_bias_z = 0;
 
         OutputInterface<double> gimbal_yaw_velocity_imu_;
         OutputInterface<double> gimbal_pitch_velocity_imu_;
@@ -233,9 +214,6 @@ private:
         device::DjiMotor gimbal_pitch_motor_;
         device::DjiMotor gimbal_left_friction_;
         device::DjiMotor gimbal_right_friction_;
-
-        filter::LowPassFilter<> imu_gy_velocity_filter_{4.0f, 1000.0f};
-        filter::LowPassFilter<> imu_gz_velocity_filter_{8.0f, 1000.0f};
 
         std::unique_ptr<librmcs::board::CBoard> board_;
     };

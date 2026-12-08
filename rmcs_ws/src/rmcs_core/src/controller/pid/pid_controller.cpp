@@ -1,3 +1,5 @@
+#include <cmath>
+
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -21,7 +23,8 @@ public:
         , feedforward_(*this, "feedforward", 0.0)
         , pid_calculator_(
               get_parameter("kp").as_double(), get_parameter("ki").as_double(),
-              get_parameter("kd").as_double()) {
+              get_parameter("kd").as_double())
+        , reset_on_invalid_(get_parameter_or("reset_on_invalid", false)) {
 
         register_output(get_parameter("control").as_string(), control_);
 
@@ -37,6 +40,8 @@ public:
 
     void update() override {
         auto err = *setpoint_ - *measurement_;
+        if (reset_on_invalid_ && !std::isfinite(err))
+            pid_calculator_.reset();
         *control_ = *feedforward_ + pid_calculator_.update(err);
     }
 
@@ -44,6 +49,7 @@ private:
     SmartInput measurement_, setpoint_, feedforward_;
 
     PidCalculator pid_calculator_;
+    const bool reset_on_invalid_;
 
     OutputInterface<double> control_;
 };

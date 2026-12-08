@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <eigen3/Eigen/Geometry>
 #include <librmcs/board/c_board.hpp>
@@ -21,16 +22,17 @@
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
 #include <rclcpp/node_options.hpp>
+#include <rmcs_description/tf_description.hpp>
 #include <rmcs_executor/component.hpp>
 
 #include "controller/pid/pid_calculator.hpp"
 #include "filter/low_pass_filter.hpp"
-#include "hardware/camera_tag_follow.hpp"
 #include "hardware/device/bmi088_ekf.hpp"
 #include "hardware/device/board_clock_lifter.hpp"
 #include "hardware/device/can_packet.hpp"
 #include "hardware/device/dji_motor.hpp"
 #include "hardware/device/dr16.hpp"
+#include "hardware/mini_infantry_gimbal_imu.hpp"
 #include "hardware/tag_distance_gate.hpp"
 
 namespace rmcs_core::hardware {
@@ -47,9 +49,13 @@ double read_number_parameter(rclcpp::Node& node, const std::string& name, double
 }
 
 struct ManualCommands {
-    std::optional<double> pitch, yaw;
+    Eigen::Vector2d gimbal_motion = Eigen::Vector2d::Zero();
+    Eigen::Vector2d mouse_velocity = Eigen::Vector2d::Zero();
+    rmcs_msgs::Mouse mouse = rmcs_msgs::Mouse::zero();
     bool run_m2006 = false;
-    std::optional<Eigen::Vector2d> chassis_motion;
+    Eigen::Vector2d chassis_motion = Eigen::Vector2d::Zero();
+    rmcs_msgs::Keyboard keyboard = rmcs_msgs::Keyboard::zero();
+    double rotary_knob = 0.0;
     rmcs_msgs::Switch s2 = rmcs_msgs::Switch::UNKNOWN;
     rmcs_msgs::Switch s1 = rmcs_msgs::Switch::UNKNOWN;
 };
@@ -70,11 +76,13 @@ ManualCommands manual_commands(const device::Dr16& remote) {
     if (!rmcs_msgs::remote_control_enabled(commands.s2, commands.s1))
         return commands;
 
-    const auto left = remote.joystick_left();
-    commands.pitch = -left.x();
-    commands.yaw = left.y();
+    commands.gimbal_motion = remote.joystick_left();
+    commands.mouse_velocity = remote.mouse_velocity();
+    commands.mouse = remote.mouse();
     commands.run_m2006 = commands.s2 == rmcs_msgs::Switch::DOWN;
     commands.chassis_motion = remote.joystick_right();
+    commands.keyboard = remote.keyboard();
+    commands.rotary_knob = remote.rotary_knob();
     return commands;
 }
 
@@ -89,13 +97,19 @@ public:
               get_component_name(),
               rclcpp::NodeOptions{}.automatically_declare_parameters_from_overrides(true)}
         , board_mode_{read_board_mode(*this)}
+        , chassis_enabled_{board_mode_ != BoardMode::kBoard1 && get_parameter_or("chassis.enabled", false)}
         , yaw_follow_{read_yaw_follow(*this)}
         , command_{create_partner_component<Command>(get_component_name() + "_command", *this)}
-        , motor_1_{*this, *command_, "/gm6020", "", 1}
-        , motor_2_{*this,       *command_,
-                   "/gm6020_2", "motor_2.",
-                   2,           yaw_follow_ ? yaw_follow_->zero_encoder_count.value_or(0) : 0} {
-        motor_1_.enable_angle_hold(*this, "");
+        , pitch_zero_{read_pitch_zero(*this)}
+        , pitch_motor_{*this, *command_, "/gimbal/pitch", pitch_motor_config(*this, pitch_zero_)}
+        , yaw_motor_{
+              *this, *command_, "/gimbal/yaw", yaw_motor_config(yaw_follow_)}
+        , chassis_{
+              *this, *command_, chassis_enabled_ && yaw_follow_ && yaw_follow_->rotate_chassis}
+        , gimbal_imu_{
+              static_cast<std::int16_t>(get_parameter_or("imu_bias_x", std::int64_t{0})),
+              static_cast<std::int16_t>(get_parameter_or("imu_bias_y", std::int64_t{0})),
+              static_cast<std::int16_t>(get_parameter_or("imu_bias_z", std::int64_t{0}))} {
         const auto serial_1 = get_parameter_or("board_serial", std::string{});
         const auto serial_2 = get_parameter_or("motor_2.board_serial", std::string{});
         if (board_mode_ == BoardMode::kBoth && !serial_2.empty()
@@ -126,14 +140,28 @@ public:
                 m2006_distance_gate_.emplace(*this, distance_topic);
         }
 
-        const auto tag_topic = get_parameter_or("camera_tag_follow.markers_topic", std::string{});
-        if (!tag_topic.empty())
-            camera_tag_follow_.emplace(*this, tag_topic);
+        register_output("/tf", tf_);
+        tf_->set_transform<rmcs_description::PitchLink, rmcs_description::CameraLink>(
+            Eigen::Isometry3d::Identity());
+        register_output("/gimbal/pitch/available", pitch_available_, false);
+        register_output("/gimbal/yaw/available", yaw_available_, false);
+        register_output("/gimbal/pitch/velocity_imu", pitch_velocity_, kNaN);
+        register_output("/gimbal/yaw/velocity_imu", yaw_velocity_, kNaN);
+        register_output("/chassis/yaw/velocity_imu", chassis_yaw_velocity_, kNaN);
+        register_output("/remote/joystick/left", gimbal_joystick_, Eigen::Vector2d::Zero());
+        register_output("/remote/mouse/velocity", mouse_velocity_, Eigen::Vector2d::Zero());
+        register_output("/remote/mouse", mouse_, rmcs_msgs::Mouse::zero());
 
-        if (board_mode_ != BoardMode::kBoard1 && get_parameter_or("chassis.enabled", false)) {
+        register_output("/remote/joystick/right", joystick_, Eigen::Vector2d::Zero());
+        register_output("/remote/switch/left", switch_left_, rmcs_msgs::Switch::UNKNOWN);
+        register_output("/remote/switch/right", switch_right_, rmcs_msgs::Switch::UNKNOWN);
+        register_output("/remote/keyboard", keyboard_, rmcs_msgs::Keyboard::zero());
+        register_output("/remote/rotary_knob", knob_, 0.0);
+        register_output("/chassis/gimbal_yaw/angle", yaw_angle_, 0.0);
+        register_output("/chassis/alignment_rotation_ratio", alignment_ratio_, 0.0);
+        if (chassis_enabled_) {
             if (serial_2.empty())
                 throw std::invalid_argument("chassis.enabled requires motor_2.board_serial");
-            chassis_.emplace(*this, *command_, yaw_follow_ && yaw_follow_->rotate_chassis);
             if (yaw_follow_ && !yaw_follow_->zero_encoder_count)
                 RCLCPP_WARN(
                     get_logger(),
@@ -144,67 +172,89 @@ public:
         const bool shared_board = board_mode_ == BoardMode::kBoth && serial_2.empty();
         if (board_mode_ != BoardMode::kBoard2)
             board_1_ = std::make_unique<CanBoard>(
-                serial_1, motor_1_.motor(), shared_board ? &motor_2_.motor() : nullptr);
+                serial_1, pitch_motor_, shared_board ? &yaw_motor_ : nullptr, nullptr, false,
+                &gimbal_imu_);
         if (board_mode_ != BoardMode::kBoard1 && !shared_board)
             board_2_ = std::make_unique<CanBoard>(
-                serial_2, motor_2_.motor(), motor_m2006_ ? &motor_m2006_->motor() : nullptr,
-                chassis_ ? &*chassis_ : nullptr, chassis_rotation_enabled());
+                serial_2, yaw_motor_, motor_m2006_ ? &motor_m2006_->motor() : nullptr,
+                chassis_enabled_ ? &chassis_ : nullptr, true);
     }
 
     void update() override {
-        auto input = (board_2_ ? board_2_ : board_1_)->read_commands();
-        const auto tracking = camera_tag_follow_ && input.yaw ? camera_tag_follow_->command()
-                                                              : std::nullopt;
-        if (tracking) {
-            input.pitch = tracking->pitch;
-            input.yaw = tracking->yaw;
-        }
-        const auto& yaw_motor = motor_2_.motor();
-        std::optional<double> body_yaw_rate;
-        if (chassis_rotation_enabled()) {
-            body_yaw_rate = board_2_->yaw_rate();
-            if (!body_yaw_rate)
-                RCLCPP_WARN_THROTTLE(
-                    get_logger(), *get_clock(), 2000,
-                    "Chassis yaw rotation is waiting for the second C board IMU");
-        }
+        const auto input = (board_2_ ? board_2_ : board_1_)->read_commands();
+        update_remote(input);
+
+        const auto body_yaw_rate = board_2_ ? board_2_->yaw_rate() : std::nullopt;
+        const auto relative_yaw = update_gimbal_feedback();
+        update_auxiliary_motor(input);
+        update_chassis_feedback(input, relative_yaw, body_yaw_rate);
+    }
+
+private:
+    static constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+    void update_remote(const ManualCommands& input) {
+        *switch_left_ = input.s2;
+        *switch_right_ = input.s1;
+        *joystick_ = input.chassis_motion;
+        *gimbal_joystick_ = input.gimbal_motion;
+        *mouse_velocity_ = input.mouse_velocity;
+        *mouse_ = input.mouse;
+        *keyboard_ = input.keyboard;
+        *knob_ = input.rotary_knob;
+    }
+
+    std::optional<double> update_gimbal_feedback() {
+        pitch_motor_.update_status();
+        yaw_motor_.update_status();
+        const bool pitch_motor_online = board_1_ && pitch_motor_.alive();
+        const bool yaw_motor_online = board_mode_ != BoardMode::kBoard1 && yaw_motor_.alive();
+
+        double yaw_velocity = kNaN;
+        double pitch_velocity = kNaN;
+        const bool imu_online = board_1_ && gimbal_imu_.update(*tf_, yaw_velocity, pitch_velocity);
+        if (board_1_ && !imu_online)
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "Gimbal control is waiting for fresh upper-board IMU feedback");
+        *pitch_available_ = pitch_motor_online && imu_online;
+        *yaw_available_ = yaw_motor_online && imu_online;
+        *pitch_velocity_ = *pitch_available_ ? pitch_velocity : kNaN;
+        *yaw_velocity_ = *yaw_available_ ? yaw_velocity : kNaN;
+
+        if (pitch_motor_online && !pitch_zero_ && !startup_pitch_angle_)
+            startup_pitch_angle_ = pitch_motor_.angle();
+        const double pitch = pitch_motor_.angle() - startup_pitch_angle_.value_or(0.0);
+
+        using namespace rmcs_description;
+        tf_->set_state<GimbalCenterLink, YawLink>(yaw_motor_.angle());
+        tf_->set_state<YawLink, PitchLink>(pitch);
+
         if (board_mode_ != BoardMode::kBoard2) {
-            motor_1_.update(input.pitch);
             RCLCPP_INFO_THROTTLE(
-                get_logger(), *get_clock(), 2000, "GM6020 ID 1 CAN1 feedback: %s",
-                motor_1_.motor().alive() ? "0x205 received" : "no recent 0x205");
+                get_logger(), *get_clock(), 2000,
+                "GM6020 ID 1 CAN1 feedback: %s | pitch encoder raw=%d "
+                "stick_x=%+.3f imu_online=%d pitch_available=%d",
+                pitch_motor_online ? "0x205 received" : "no recent 0x205",
+                pitch_motor_.last_raw_angle(), gimbal_joystick_->x(),
+                static_cast<int>(imu_online), static_cast<int>(*pitch_available_));
         }
-        std::optional<double> relative_yaw;
-        if (board_mode_ != BoardMode::kBoard1) {
-            const auto chassis_rate_in_motor_axis = body_yaw_rate.transform(
-                [this](double rate) { return yaw_follow_->direction * rate; });
-            motor_2_.update(
-                input.yaw, MotorControl::IdleControl::kZeroSpeed, chassis_rate_in_motor_axis);
-            relative_yaw = gimbal_yaw_in_chassis(yaw_motor);
-            if (yaw_motor.alive()) {
-                constexpr double kRadToDeg = 180.0 / std::numbers::pi;
-                constexpr double kUnavailable = std::numeric_limits<double>::quiet_NaN();
-                const auto gimbal_world_rate = body_yaw_rate.transform([&](double rate) {
-                    return rate + yaw_follow_->direction * yaw_motor.velocity();
-                });
-                RCLCPP_INFO_THROTTLE(
-                    get_logger(), *get_clock(), 2000,
-                    "GM6020 ID 2 CAN1 feedback 0x206: yaw encoder raw=%d, "
-                    "relative yaw=%+.1f deg, chassis yaw rate=%+.1f deg/s, "
-                    "gimbal world yaw rate=%+.1f deg/s",
-                    yaw_motor.last_raw_angle(),
-                    yaw_follow_ ? relative_yaw.value_or(kUnavailable) * kRadToDeg : kUnavailable,
-                    body_yaw_rate.value_or(kUnavailable) * kRadToDeg,
-                    gimbal_world_rate.value_or(kUnavailable) * kRadToDeg);
-            } else {
-                RCLCPP_WARN_THROTTLE(
-                    get_logger(), *get_clock(), 2000, "GM6020 ID 2 CAN1 feedback: no recent 0x206");
-            }
+        if (yaw_motor_online) {
+            constexpr double kRadPerSecToRpm = 60.0 / (2.0 * std::numbers::pi);
+            RCLCPP_INFO_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "GM6020 ID 2 CAN1 feedback 0x206: yaw encoder raw=%d | "
+                "stick=%+.3f speed=%+.1f rpm prev_cmd=%+.3f",
+                yaw_motor_.last_raw_angle(), gimbal_joystick_->y(),
+                yaw_motor_.velocity() * kRadPerSecToRpm, yaw_motor_.control_torque());
         }
+        return gimbal_yaw_in_chassis(yaw_motor_online);
+    }
+
+    void update_auxiliary_motor(const ManualCommands& input) {
         if (motor_m2006_) {
             const bool distance_ok = !m2006_distance_gate_ || m2006_distance_gate_->in_range();
-            motor_m2006_->update(
-                input.run_m2006 && distance_ok ? std::optional{1.0} : std::nullopt);
+            motor_m2006_->update(input.run_m2006 && distance_ok);
             const auto& motor = motor_m2006_->motor();
             const char* vision = m2006_distance_gate_ ? (distance_ok ? "IN_RANGE" : "NOT_READY")
                                                     : "MANUAL";
@@ -218,11 +268,28 @@ public:
                 switch_name(input.s1), vision, motor.control_torque(), motor.torque(),
                 motor.velocity() * kRadPerSecToRpm);
         }
-        if (chassis_)
-            chassis_->update(input.chassis_motion, relative_yaw, body_yaw_rate);
     }
 
-private:
+    void update_chassis_feedback(
+        const ManualCommands& input, std::optional<double> relative_yaw,
+        std::optional<double> body_yaw_rate) {
+        if (chassis_rotation_enabled() && !body_yaw_rate)
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 2000,
+                "Chassis yaw rotation is waiting for the second C board IMU");
+        *chassis_yaw_velocity_ = body_yaw_rate.value_or(kNaN);
+        *yaw_angle_ = relative_yaw.value_or(kNaN);
+        chassis_.update_feedback();
+        *alignment_ratio_ =
+            chassis_
+                .calculate_rotation_ratio(
+                    rmcs_msgs::remote_control_enabled(input.s2, input.s1) && chassis_.all_alive()
+                        ? relative_yaw
+                        : std::nullopt,
+                    body_yaw_rate)
+                .value_or(0.0);
+    }
+
     enum class BoardMode { kBoth, kBoard1, kBoard2 };
 
     struct YawFollow {
@@ -252,16 +319,41 @@ private:
     }
 
     bool chassis_rotation_enabled() const {
-        return chassis_ && yaw_follow_ && yaw_follow_->rotate_chassis
+        return chassis_enabled_ && yaw_follow_ && yaw_follow_->rotate_chassis
             && yaw_follow_->zero_encoder_count;
     }
 
-    std::optional<double> gimbal_yaw_in_chassis(const device::DjiMotor& yaw_motor) const {
+    static std::optional<int> read_pitch_zero(rclcpp::Node& node) {
+        const auto zero = node.get_parameter_or("pitch_motor_zero_point", std::int64_t{-1});
+        if (zero < -1 || zero >= 8192)
+            throw std::invalid_argument("pitch_motor_zero_point must be -1 or between 0 and 8191");
+        return zero == -1 ? std::nullopt : std::optional{static_cast<int>(zero)};
+    }
+
+    static device::DjiMotor::Config
+        pitch_motor_config(rclcpp::Node& node, std::optional<int> zero) {
+        device::DjiMotor::Config config{device::DjiMotor::Type::kGM6020Voltage, 1};
+        config.enable_multi_turn_angle().set_encoder_zero_point(zero.value_or(0));
+        if (node.get_parameter_or("pitch_motor_reversed", false))
+            config.set_reversed();
+        return config;
+    }
+
+    static device::DjiMotor::Config yaw_motor_config(const std::optional<YawFollow>& follow) {
+        device::DjiMotor::Config config{device::DjiMotor::Type::kGM6020Voltage, 2};
+        config.enable_multi_turn_angle().set_encoder_zero_point(
+            follow ? follow->zero_encoder_count.value_or(0) : 0);
+        if (follow && follow->direction < 0)
+            config.set_reversed();
+        return config;
+    }
+
+    std::optional<double> gimbal_yaw_in_chassis(bool yaw_motor_online) const {
         if (!yaw_follow_)
             return 0.0;
-        if (!yaw_follow_->zero_encoder_count || !yaw_motor.alive())
+        if (!yaw_follow_->zero_encoder_count || !yaw_motor_online)
             return std::nullopt;
-        return std::remainder(yaw_follow_->direction * yaw_motor.angle(), 2.0 * std::numbers::pi);
+        return std::remainder(yaw_motor_.angle(), 2.0 * std::numbers::pi);
     }
 
     static BoardMode read_board_mode(rclcpp::Node& node) {
@@ -286,24 +378,9 @@ private:
         MiniInfantry1& hardware_;
     };
 
-    class MotorControl {
+    class AuxiliaryMotor {
     public:
-        enum class IdleControl { kHoldAngle, kZeroSpeed };
-
-        MotorControl(
-            MiniInfantry1& hardware, Command& command, const std::string& interface_prefix,
-            const std::string& parameter_prefix, std::uint8_t id, int zero_encoder_count = 0)
-            : MotorControl{
-                  hardware,
-                  command,
-                  interface_prefix,
-                  parameter_prefix,
-                  device::DjiMotor::Config{device::DjiMotor::Type::kGM6020Voltage, id}
-                      .enable_multi_turn_angle()
-                      .set_encoder_zero_point(zero_encoder_count),
-                  read_number_parameter(hardware, parameter_prefix + "target_speed_rpm", 100.0)} {}
-
-        MotorControl(
+        AuxiliaryMotor(
             MiniInfantry1& hardware, Command& command, const std::string& interface_prefix,
             const std::string& parameter_prefix, const device::DjiMotor::Config& config,
             double target_output_speed_rpm)
@@ -323,17 +400,6 @@ private:
             hardware.register_output(interface_prefix + "/control_torque", control_torque_, 0.0);
         }
 
-        void enable_angle_hold(rclcpp::Node& node, const std::string& parameter_prefix) {
-            angle_pid_.emplace(
-                controller::pid::make_pid_calculator(
-                    node, parameter_prefix + "angle_pid.", 6.0, 0.0, 0.0));
-            if (!(angle_pid_->integral_min <= angle_pid_->integral_max))
-                throw std::invalid_argument(
-                    parameter_prefix + "angle_pid.integral_min must be <= integral_max");
-            angle_pid_->output_min = -jog_velocity_;
-            angle_pid_->output_max = jog_velocity_;
-        }
-
         void set_torque_limit(rclcpp::Node& node, const std::string& name, double default_value) {
             const double torque_limit = read_number_parameter(node, name, default_value);
             if (!(torque_limit >= 0.0 && torque_limit <= motor_.max_torque()))
@@ -344,80 +410,29 @@ private:
             speed_pid_.output_max = torque_limit;
         }
 
-        void update(
-            std::optional<double> direction, IdleControl idle_control = IdleControl::kHoldAngle,
-            std::optional<double> velocity_compensation = std::nullopt) {
+        void update(bool requested) {
             motor_.update_status();
-            if (!motor_.alive())
-                direction.reset();
-
-            constexpr double kStationaryChassisRate = 0.02; // rad/s
-            const bool braking_only =
-                direction == 0 && idle_control == IdleControl::kZeroSpeed
-                && std::abs(velocity_compensation.value_or(0.0)) < kStationaryChassisRate;
-            if (braking_only && motor_.velocity() == 0.0)
-                direction.reset();
-            update_control(
-                direction, direction == 0 && idle_control == IdleControl::kHoldAngle,
-                velocity_compensation, braking_only);
-        }
-
-        void update_control(
-            std::optional<double> speed_ratio, bool hold_position,
-            std::optional<double> velocity_compensation = std::nullopt, bool braking_only = false) {
-            const auto direction = speed_ratio.transform([](double ratio) {
-                constexpr double kZeroTolerance = 1e-12;
-                return static_cast<int>(ratio > kZeroTolerance)
-                     - static_cast<int>(ratio < -kZeroTolerance);
-            });
-            if (direction != last_direction_ || hold_position != holding_position_
-                || velocity_compensation.has_value() != velocity_compensated_) {
-                if (angle_pid_) {
-                    angle_pid_->reset();
-                    if (hold_position)
-                        hold_angle_ = motor_.angle();
-                }
+            requested = requested && motor_.alive();
+            if (requested != running_)
                 speed_pid_.reset();
-                last_direction_ = direction;
-                holding_position_ = hold_position;
-                velocity_compensated_ = velocity_compensation.has_value();
-            }
 
-            if (!speed_ratio || (hold_position && !angle_pid_)) {
-                *control_torque_ = 0.0;
-                return;
-            }
-
-            const double target_velocity = hold_position
-                                             ? angle_pid_->update(hold_angle_ - motor_.angle())
-                                             : *speed_ratio * jog_velocity_;
-            // As in EccentricDualYaw, add the chassis rate to get the gimbal's world rate.
-            const double velocity = motor_.velocity() + velocity_compensation.value_or(0.0);
-            if (braking_only)
-                speed_pid_.clear_integral();
-            const double torque = speed_pid_.update(target_velocity - velocity);
-            // With the chassis stopped, use the speed loop only to dissipate residual motion.
-            *control_torque_ = braking_only && !(torque * velocity < 0.0) ? 0.0 : torque;
+            *control_torque_ = requested ? speed_pid_.update(jog_velocity_ - motor_.velocity()) : 0.0;
+            running_ = requested;
         }
 
         device::DjiMotor& motor() { return motor_; }
 
     private:
         const double jog_velocity_;
-        std::optional<controller::pid::PidCalculator> angle_pid_;
         controller::pid::PidCalculator speed_pid_;
-        std::optional<int> last_direction_;
-        bool holding_position_ = false;
-        bool velocity_compensated_ = false;
-        double hold_angle_ = 0.0;
+        bool running_ = false;
         OutputInterface<double> control_torque_;
         device::DjiMotor motor_;
     };
 
     class Chassis {
     public:
-        Chassis(MiniInfantry1& hardware, Command& command, bool rotate_with_yaw)
-            : motion_directions_{read_motion_directions(hardware)} {
+        Chassis(MiniInfantry1& hardware, Command& command, bool rotate_with_yaw) {
             if (rotate_with_yaw) {
                 const double deadband_deg = read_number_parameter(
                     hardware, "chassis.yaw_follow.rotation_deadband_deg", 3.0);
@@ -456,76 +471,44 @@ private:
                 rotation_pid_->output_max = max_ratio;
             }
 
-            const auto motor_defaults =
-                device::DjiMotor::Config{device::DjiMotor::Type::kM3508}.enable_multi_turn_angle();
-            // Older YAML files specify rotor RPM. The output-shaft setting takes precedence.
-            const double output_rpm =
-                hardware.has_parameter("chassis.target_output_speed_rpm")
-                    ? read_number_parameter(hardware, "chassis.target_output_speed_rpm", 0.0)
-                    : read_number_parameter(hardware, "chassis.target_speed_rpm", 1000.0)
-                          / motor_defaults.reduction_ratio;
-            const bool has_torque_limit = hardware.has_parameter("chassis.torque_limit_nm");
-
             constexpr std::array wheel_names{
                 "/chassis/right_front_wheel", "/chassis/left_front_wheel",
                 "/chassis/left_back_wheel", "/chassis/right_back_wheel"};
-            const auto& forward = motion_directions_[std::to_underlying(Direction::kForward)];
-            for (std::size_t index = 0; index < wheels_.size(); ++index) {
-                auto config = motor_defaults;
-                config.id = static_cast<std::uint8_t>(index + 1);
-                if (forward[index] < 0)
+            auto reversed = hardware.get_parameter_or(
+                "chassis.wheel_reversed", std::vector<bool>{true, true, true, true});
+            if (reversed.size() != wheels_.size())
+                throw std::invalid_argument("chassis.wheel_reversed needs four CAN ID entries");
+            for (std::size_t i = 0; i < wheels_.size(); ++i) {
+                device::DjiMotor::Config config{
+                    device::DjiMotor::Type::kM3508, static_cast<std::uint8_t>(i + 1)};
+                if (reversed[i])
                     config.set_reversed();
-
-                auto& wheel = wheels_[index].emplace(
-                    hardware, command, wheel_names[index], "chassis.", config, output_rpm);
-                wheel.enable_angle_hold(hardware, "chassis.");
-                if (has_torque_limit)
-                    wheel.set_torque_limit(
-                        hardware, "chassis.torque_limit_nm", wheel.motor().max_torque());
+                wheels_[i].emplace(
+                    hardware, command, wheel_names[i], config.enable_multi_turn_angle());
             }
         }
 
-        void update(
-            std::optional<Eigen::Vector2d> motion, std::optional<double> relative_yaw,
-            std::optional<double> body_yaw_rate) {
-            // A partial set of wheel commands cannot produce the requested chassis motion.
-            for (auto& wheel : wheels_) {
-                wheel->motor().update_status();
-                if (!wheel->motor().alive())
-                    motion.reset();
-            }
-            // Follow the measured encoder angle so physical alignment ends the turn.
-            const auto rotation_ratio =
-                calculate_rotation_ratio(motion ? relative_yaw : std::nullopt, body_yaw_rate);
-            const bool driving = motion && relative_yaw && (!motion->isZero() || rotation_ratio);
-            const auto speed_ratios =
-                driving ? wheel_speed_ratios(*motion, *relative_yaw, rotation_ratio.value_or(0.0))
-                        : WheelSpeedRatios{};
-            for (std::size_t index = 0; index < wheels_.size(); ++index) {
-                wheels_[index]->update_control(
-                    motion ? std::optional{speed_ratios[index]} : std::nullopt, motion && !driving);
-            }
+        void update_feedback() {
+            for (auto& wheel : wheels_)
+                wheel->update_status();
+        }
+
+        bool all_alive() const {
+            return std::ranges::all_of(wheels_, [](const auto& wheel) { return wheel->alive(); });
         }
 
         device::CanPacket8 command_packet() {
             auto packet = device::CanPacket8{0};
             for (auto& wheel : wheels_)
-                packet << wheel->motor();
+                packet << *wheel;
             return packet;
         }
 
         void store_status(std::uint32_t can_id, std::span<const std::byte> data) {
             for (auto& wheel : wheels_)
-                if (wheel->motor().match_then_store_status(can_id, data))
+                if (wheel->match_then_store_status(can_id, data))
                     return;
         }
-
-    private:
-        enum class Direction : std::size_t { kForward, kBackward, kLeft, kRight };
-
-        using WheelDirections = std::array<int, 4>;
-        using MotionDirections = std::array<WheelDirections, 4>;
-        using WheelSpeedRatios = std::array<double, 4>;
 
         std::optional<double> calculate_rotation_ratio(
             std::optional<double> relative_yaw, std::optional<double> body_yaw_rate) {
@@ -556,87 +539,13 @@ private:
                                : std::clamp(damped_ratio, rotation_pid_->output_min, 0.0);
         }
 
-        WheelSpeedRatios
-            wheel_speed_ratios(const Eigen::Vector2d& motion, double yaw, double rotation) const {
-            const Eigen::Vector2d body_velocity =
-                Eigen::Rotation2Dd{yaw} * (motion / std::max(1.0, motion.norm()));
-            const auto& longitudinal = motion_directions_[std::to_underlying(
-                body_velocity.x() >= 0.0 ? Direction::kForward : Direction::kBackward)];
-            const auto& lateral = motion_directions_[std::to_underlying(
-                body_velocity.y() >= 0.0 ? Direction::kLeft : Direction::kRight)];
-            const auto& forward = motion_directions_[std::to_underlying(Direction::kForward)];
-            const auto& left = motion_directions_[std::to_underlying(Direction::kLeft)];
-            constexpr std::array front_side{1, 1, -1, -1};
-            constexpr std::array left_side{-1, 1, 1, -1};
-
-            WheelSpeedRatios ratios{};
-            double peak = 1.0;
-            for (std::size_t index = 0; index < ratios.size(); ++index) {
-                // Project both translation and the wheel's tangential rotation velocity.
-                const double turn =
-                    0.5 * rotation
-                    * (front_side[index] * left[index] - left_side[index] * forward[index]);
-                ratios[index] = (std::abs(body_velocity.x()) * longitudinal[index]
-                                 + std::abs(body_velocity.y()) * lateral[index] + turn)
-                              * forward[index];
-                peak = std::max(peak, std::abs(ratios[index]));
-            }
-            for (auto& ratio : ratios)
-                ratio /= peak;
-            return ratios;
-        }
-
-        static WheelDirections read_wheel_directions(
-            rclcpp::Node& node, const std::string& name, WheelDirections defaults) {
-            if (!node.has_parameter(name))
-                return defaults;
-
-            const auto directions = node.get_parameter(name).as_integer_array();
-            if (directions.size() != defaults.size())
-                throw std::invalid_argument(name + " must contain four values");
-
-            WheelDirections result{};
-            for (std::size_t index = 0; index < result.size(); ++index) {
-                if (directions[index] != -1 && directions[index] != 1)
-                    throw std::invalid_argument(name + " must contain only -1 or 1");
-                result[index] = static_cast<int>(directions[index]);
-            }
-            return result;
-        }
-
-        static WheelDirections reverse_directions(WheelDirections directions) {
-            for (auto& direction : directions)
-                direction = -direction;
-            return directions;
-        }
-
-        static MotionDirections read_motion_directions(rclcpp::Node& node) {
-            const auto forward = read_wheel_directions(
-                node,
-                node.has_parameter("chassis.motion_directions.forward")
-                    ? "chassis.motion_directions.forward"
-                    : "chassis.wheel_directions",
-                {-1, 1, 1, -1});
-            const auto left =
-                read_wheel_directions(node, "chassis.motion_directions.left", {1, 1, -1, -1});
-
-            MotionDirections directions{};
-            directions[std::to_underlying(Direction::kForward)] = forward;
-            directions[std::to_underlying(Direction::kBackward)] = read_wheel_directions(
-                node, "chassis.motion_directions.backward", reverse_directions(forward));
-            directions[std::to_underlying(Direction::kLeft)] = left;
-            directions[std::to_underlying(Direction::kRight)] = read_wheel_directions(
-                node, "chassis.motion_directions.right", reverse_directions(left));
-            return directions;
-        }
-
-        const MotionDirections motion_directions_;
+    private:
         std::optional<controller::pid::PidCalculator> rotation_pid_;
         double rotation_deadband_ = 0.0;
         double rotation_restart_ = 0.0;
         double rotation_rate_damping_ = 0.0;
         bool rotation_active_ = false;
-        std::array<std::optional<MotorControl>, 4> wheels_;
+        std::array<std::optional<device::DjiMotor>, 4> wheels_;
     };
 
     class CanBoard final : public librmcs::board::CBoard::Callback {
@@ -644,10 +553,11 @@ private:
         CanBoard(
             std::string_view serial, device::DjiMotor& motor,
             device::DjiMotor* shared_motor = nullptr, Chassis* chassis = nullptr,
-            bool track_chassis_yaw = false)
+            bool track_chassis_yaw = false, MiniInfantryGimbalImu* gimbal_imu = nullptr)
             : motor_{motor}
             , shared_motor_{shared_motor}
             , chassis_{chassis}
+            , gimbal_imu_{gimbal_imu}
             , imu_{track_chassis_yaw ? std::make_unique<device::Bmi088Ekf>() : nullptr}
             , board_{*this, serial} {}
 
@@ -691,8 +601,9 @@ private:
         void command_update() {
             // Unassigned slots in the 0x1FF frame remain zero.
             auto packet = device::CanPacket8{0};
-            packet << motor_;
-            if (shared_motor_)
+            if (motor_.alive())
+                packet << motor_;
+            if (shared_motor_ && shared_motor_->alive())
                 packet << *shared_motor_;
             auto transmission = board_.start_transmit();
             transmission.can_transmit(
@@ -716,6 +627,10 @@ private:
         }
 
         void accelerometer_receive_callback(const View::ImuAccelerometer& data) override {
+            if (gimbal_imu_) {
+                gimbal_imu_->store_accelerometer(data.x, data.y, data.z, data.timestamp_quarter_us);
+                return;
+            }
             if (!imu_)
                 return;
             const auto timestamp = board_clock_lifter_.advance_timebase(data.timestamp_quarter_us);
@@ -723,6 +638,10 @@ private:
         }
 
         void gyroscope_receive_callback(const View::ImuGyroscope& data) override {
+            if (gimbal_imu_) {
+                gimbal_imu_->store_gyroscope(data.x, data.y, data.z, data.timestamp_quarter_us);
+                return;
+            }
             if (!imu_)
                 return;
             const auto timestamp = board_clock_lifter_.lift_timestamp(data.timestamp_quarter_us);
@@ -744,6 +663,7 @@ private:
         device::DjiMotor& motor_;
         device::DjiMotor* shared_motor_;
         Chassis* chassis_;
+        MiniInfantryGimbalImu* gimbal_imu_;
         std::unique_ptr<device::Bmi088Ekf> imu_;
         device::BoardClockLifter board_clock_lifter_;
         std::optional<device::Bmi088Ekf::TimePoint> last_imu_timestamp_;
@@ -763,14 +683,24 @@ private:
     }
 
     const BoardMode board_mode_;
+    const bool chassis_enabled_;
     const std::optional<YawFollow> yaw_follow_;
     std::shared_ptr<Command> command_;
-    MotorControl motor_1_;
-    MotorControl motor_2_;
-    std::optional<MotorControl> motor_m2006_;
+    const std::optional<int> pitch_zero_;
+    std::optional<double> startup_pitch_angle_;
+    device::DjiMotor pitch_motor_, yaw_motor_;
+    std::optional<AuxiliaryMotor> motor_m2006_;
     std::optional<TagDistanceGate> m2006_distance_gate_;
-    std::optional<CameraTagFollow> camera_tag_follow_;
-    std::optional<Chassis> chassis_;
+    OutputInterface<rmcs_description::Tf> tf_;
+    OutputInterface<bool> pitch_available_, yaw_available_;
+    OutputInterface<double> pitch_velocity_, yaw_velocity_, chassis_yaw_velocity_;
+    OutputInterface<Eigen::Vector2d> joystick_, gimbal_joystick_, mouse_velocity_;
+    OutputInterface<rmcs_msgs::Mouse> mouse_;
+    OutputInterface<rmcs_msgs::Switch> switch_left_, switch_right_;
+    OutputInterface<rmcs_msgs::Keyboard> keyboard_;
+    OutputInterface<double> knob_, yaw_angle_, alignment_ratio_;
+    Chassis chassis_;
+    MiniInfantryGimbalImu gimbal_imu_;
     std::unique_ptr<CanBoard> board_1_;
     std::unique_ptr<CanBoard> board_2_;
 };

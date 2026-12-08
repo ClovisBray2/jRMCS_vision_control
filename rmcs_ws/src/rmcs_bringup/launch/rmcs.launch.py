@@ -27,6 +27,9 @@ class MyLaunchDescriptionEntity(LaunchDescriptionEntity):
             is_automatic = False
             robot_name = robot_config
 
+        if robot_name == "mini_infantry1-tag-test":
+            robot_name = "mini_infantry1"
+
         entities.append(
             LogInfo(
                 msg=f"Starting RMCS on robot '{robot_config}'{'(automatic)' if is_automatic else ''} -> {robot_name}.yaml"
@@ -36,14 +39,12 @@ class MyLaunchDescriptionEntity(LaunchDescriptionEntity):
         config_dir = os.path.join(FindPackageShare("rmcs_bringup").perform(context), "config")
         config = os.path.join(config_dir, robot_name + ".yaml")
         executor_parameters = [config]
-        if robot_name in ("tag-distance-test", "tag-distance-bench", "mini_infantry1-tag-test"):
-            detector_parameters = [config]
-            if robot_name != "tag-distance-test":
-                detector_parameters.insert(0, os.path.join(config_dir, "tag-distance-test.yaml"))
-            executor_parameters = [os.path.join(config_dir, "tag-test.yaml")]
-            if robot_name == "mini_infantry1-tag-test":
-                executor_parameters.append(os.path.join(config_dir, "mini_infantry1.yaml"))
-            executor_parameters.extend(detector_parameters)
+        detector_parameters = [config]
+        if robot_name == "tag-distance-bench":
+            detector_parameters.insert(0, os.path.join(config_dir, "tag-distance-test.yaml"))
+        if robot_name in ("tag-distance-test", "tag-distance-bench"):
+            executor_parameters = [os.path.join(config_dir, "tag-test.yaml"), *detector_parameters]
+        if robot_name in ("mini_infantry1", "tag-distance-test", "tag-distance-bench"):
             entities.append(
                 Node(
                     package="rmcs_camera_preview",

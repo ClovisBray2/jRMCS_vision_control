@@ -30,10 +30,13 @@ public:
         register_input("/remote/switch/left", switch_left_);
         register_input("/remote/keyboard", keyboard_);
 
-        register_input("/gimbal/yaw/angle", gimbal_yaw_angle_, false);
+        register_input(
+            node::param_or("gimbal_yaw_measurement", std::string{"/gimbal/yaw/angle"}),
+            gimbal_yaw_angle_, false);
         register_input("/gimbal/yaw/control_angle_error", gimbal_yaw_angle_error_, false);
 
         register_input("/chassis/yaw/velocity_imu", chassis_yaw_velocity_imu_, false);
+        register_input("/chassis/alignment_rotation_ratio", alignment_rotation_ratio_, false);
 
         register_input("/chassis/climber/direction", chassis_climb_direction_, false);
         register_input("/chassis/climber/speed", chassis_climb_speed_, false);
@@ -55,7 +58,7 @@ public:
             gimbal_yaw_angle_.make_and_bind_directly(0.0);
             node::warn("Failed to fetch \"/gimbal/yaw/angle\". Set to 0.0.");
         }
-        if (!gimbal_yaw_angle_error_.ready()) {
+        if (!gimbal_yaw_angle_error_.ready() && !alignment_rotation_ratio_.ready()) {
             gimbal_yaw_angle_error_.make_and_bind_directly(0.0);
             node::warn("Failed to fetch \"/gimbal/yaw/control_angle_error\". Set to 0.0.");
         }
@@ -91,6 +94,18 @@ public:
         do {
             if (!remote_control_enabled(switch_left, switch_right)) {
                 reset_all_controls();
+                break;
+            }
+
+            if (alignment_rotation_ratio_.ready()) {
+                *mode_ = ChassisMode::ALIGNMENT;
+                *chassis_angle_ = -*gimbal_yaw_angle_;
+                *chassis_control_angle_ = 0.0;
+                chassis_control_velocity_->vector.setZero();
+                if (std::isfinite(*gimbal_yaw_angle_)) {
+                    chassis_control_velocity_->vector.head<2>() = body_velocity_from_stick(*joystick_right_);
+                    chassis_control_velocity_->vector.z() = *alignment_rotation_ratio_ * angular_velocity_max;
+                }
                 break;
             }
 
@@ -230,9 +245,11 @@ public:
         auto keyboard = *keyboard_;
         Eigen::Vector2d keyboard_move{keyboard.w - keyboard.s, keyboard.a - keyboard.d};
 
-        Eigen::Vector2d translational_velocity =
-            Eigen::Rotation2Dd{*gimbal_yaw_angle_} * (*joystick_right_ + keyboard_move);
+        return body_velocity_from_stick(*joystick_right_ + keyboard_move);
+    }
 
+    Eigen::Vector2d body_velocity_from_stick(const Eigen::Vector2d& motion) const {
+        Eigen::Vector2d translational_velocity = Eigen::Rotation2Dd{*gimbal_yaw_angle_} * motion;
         if (translational_velocity.norm() > 1.0)
             translational_velocity.normalize();
 
@@ -351,6 +368,7 @@ private:
     OutputInterface<double> chassis_angle_, chassis_control_angle_;
 
     InputInterface<double> chassis_yaw_velocity_imu_;
+    InputInterface<double> alignment_rotation_ratio_;
     InputInterface<double> chassis_climb_direction_;
     InputInterface<double> chassis_climb_speed_;
     InputInterface<double> chassis_measure_yaw_;

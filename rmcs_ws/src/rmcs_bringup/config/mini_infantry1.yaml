@@ -1,120 +1,212 @@
+# 每个节点的 ros__parameters 段对应其启动参数。
+# 调度各个 RMCS 组件并按依赖顺序执行更新。
 rmcs_executor:
   ros__parameters:
-    update_rate: 1000.0
+    update_rate: 1000.0  # 组件更新频率，单位 Hz。1000 Hz 对应约 1 ms 一次更新。
+    # 要加载的插件清单。箭头左侧为插件类型，右侧为实例名，对应下方的参数段。
     components:
-      - rmcs_core::hardware::MiniInfantry1 -> mini_infantry1_hardware
+      - rmcs_core::hardware::MiniInfantry1 -> mini_infantry1_hardware  # 状态反馈和 C 板指令发送。
 
+      - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller  # 生成云台的偏航、俯仰角度误差。
+      - rmcs_core::controller::pid::ErrorPidController -> yaw_angle_pid_controller  # 偏航角度环，生成目标角速度。
+      - rmcs_core::controller::pid::PidController -> yaw_velocity_pid_controller  # 偏航速度环，生成电机指令。
+      - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_pid_controller  # 俯仰角度环，生成目标角速度。
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller  # 俯仰速度环，生成电机指令。
+      - rmcs_core::controller::chassis::ChassisController -> chassis_controller  # 生成底盘平移和转向速度指令。
+      - rmcs_core::controller::chassis::JOmniWheelController -> omni_wheel_controller  # 分配四轮目标并计算电机扭矩。
+
+      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer  # 读取海康相机图像。
+      - rmcs::CameraPreviewComponent -> camera_preview  # 缩放并发布预览与检测使用的图像。
+      - rmcs::TagAimComponent -> tag_aim  # 复用已有视觉组件，根据标签位姿生成云台跟随方向。
+
+# 海康相机采集，向预览组件提供帧。
+auto_aim_capturer:
+  ros__parameters:
+    use_hardware_sync: false  # 是否使用外部曝光信号与 IMU 同步。false 表示相机自由采集。
+    imu_snapshot_topic: ""  # IMU 快照输入话题。空字符串表示不订阅；开启硬件同步时必须提供。
+    frame_topic: "/gimbal/auto_aim/camera_frame"  # 相机帧输出接口。应与 camera_preview.input_topic 一致。
+    framerate: 60.0  # 相机采集的目标帧率，单位 fps。
+
+# 把采集帧缩放并发布为 ROS 图像。
+camera_preview:
+  ros__parameters:
+    input_topic: "/gimbal/auto_aim/camera_frame"  # 采集帧输入接口，对应 auto_aim_capturer.frame_topic。
+    output_topic: "/tag_distance_test/image_raw"  # 缩放后的 ROS 图像话题，对应 tag_detect.image_topic。
+    preview_fps: 60.0  # 预览图发布帧率上限，单位 fps，也限制检测节点收到的新帧频率。
+    scale: 2  # 图像宽高的缩小倍数，整数 1～8。1 为原尺寸，2 为宽高各减半。
+
+# 识别视觉标签，发布标签位姿和带检测标注的画面。
+tag_detect:
+  ros__parameters:
+    image_topic: "/tag_distance_test/image_raw"  # 检测节点订阅的图像话题，应与 camera_preview.output_topic 一致。
+    annotated_topic: "/tag_distance_test/annotated"  # 带标签边框、距离等标注的图像话题，可在 Foxglove 中查看。
+    markers_topic: "/tag_distance_test/markers"  # 发布标签三维位姿的 MarkerArray 话题，对应 tag_aim.markers_topic。
+    frame_id: "tag_distance_test_camera"  # 标签位姿的相机光学坐标系名，对应 tag_aim.optical_frame。
+    marker_size: 0.12  # 标签黑色外框的实测边长，单位 m，用于估算位姿和距离。
+    max_rate: 60.0  # 标签检测频率上限，单位 Hz。实际频率还受图像发布频率和处理速度限制。
+    compressed_fps: 30.0  # JPEG 标注图发布帧率上限，单位 fps。默认话题为 annotated_topic 加 /compressed。
+    show_distance_window: true  # 是否在标注图上显示标签距离是否落入指定区间。
+    distance_min_m: 0.8  # 距离区间下限，单位 m，含边界。最小值为 0，且须小于或等于上限。
+    distance_max_m: 1.2  # 距离区间上限，单位 m，含边界。检测到的标签中任意一个落入区间即为距离合格。
+    distance_status_topic: "/mini_infantry1_tag_test/in_range"  # 布尔型距离判定输出话题。距离区间用于判定和画面显示，云台跟随取标签位姿。
+
+# 复用仓库现有的标签处理，让相机光轴对准选中的标签。
+tag_aim:
+  ros__parameters:
+    markers_topic: "/tag_distance_test/markers"  # 订阅标签位姿的话题，应与 tag_detect.markers_topic 一致。
+    optical_frame: "tag_distance_test_camera"  # 标签位姿的预期光学坐标系，应与 tag_detect.frame_id 一致。
+    target_id: -1  # -1 自动选取有效范围内最近标签，非负数指定固定标签 ID。
+    min_distance: 0.2  # 接受的标签距离下限，单位 m。
+    max_distance: 8.0  # 接受的标签距离上限，单位 m。
+    smoothing: 1.0  # 新方向的平滑权重，1.0 直接采用新值。
+    deadband_deg: 0.05  # 目标方向相对上次发布方向的角度死区，单位度。
+    release_timeout: 0.25  # 标签数据超时后交回遥控，单位 s。
+    use_camera_origin: true  # 使用相机光轴跟随标签。
+    publish_marker: false  # 是否额外发布世界坐标系中的标签可视化标记。
+
+# 在遥控许可有效时，为摇杆控制和视觉跟随生成云台角度误差。
+gimbal_controller:
+  ros__parameters:
+    pitch_limits_enabled: false  # 是否使用下方的俯仰角度限位。俯仰尚未标定，当前为 false。
+    upper_limit: 0.0  # 俯仰上仰端限位，单位 rad，向下为正。启用俯仰限位时生效。
+    lower_limit: 0.0  # 俯仰下俯端限位，单位 rad，向下为正。启用俯仰限位时生效。
+    yaw_upper_limit: 1000000.0  # 偏航顺时针角度限位的上界，单位 rad。当前数值用于放宽软件限位。
+    yaw_lower_limit: -1000000.0  # 偏航顺时针角度限位的下界，单位 rad。当前数值用于放宽软件限位。
+    manual_yaw_error_limit_deg: 30.0  # 手动转动时，限制偏航目标与实测方向的夹角。单位度，0 表示关闭。
+    manual_pitch_error_limit_deg: 30.0  # 手动俯仰目标相对当前角度的最大偏差，单位度。0 表示关闭偏差限制。
+    hold_current_on_enable: true  # 启用控制、轴反馈状态变化或从标签跟随切回手动时，以当前方向作为摇杆控制的起点。
+    tag_aim_requires_remote: false  # 是否额外要求右拨杆在上档或按住鼠标右键。false 时，遥控许可有效且检测到标签即可跟随。
+
+# GM6020 ID 2 的偏航角度外环，将角度误差换成目标角速度。
+yaw_angle_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/yaw/control_angle_error  # 偏航角度误差输入接口，单位 rad，来自 gimbal_controller。
+    control: /gimbal/yaw/control_velocity  # 偏航目标角速度输出接口，单位 rad/s，连接同轴速度环的 setpoint。
+    kp: 10.0  # 比例增益，决定当前误差对输出的影响。
+    ki: 0.0  # 积分增益，修正持续存在的误差；0.0 表示关闭积分项。
+    kd: 0.0  # 微分增益，根据相邻更新的误差变化修正输出；0.0 表示关闭微分项。
+    output_limit_rpm: 60.0  # 偏航目标角速度的双向上限，单位 rpm。组件内部换算为 rad/s。
+
+# GM6020 ID 2 的偏航速度内环，根据速度误差计算电机指令。
+yaw_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/yaw/velocity_imu  # 偏航实测角速度，取自上板 IMU 的 z 轴，单位 rad/s。
+    setpoint: /gimbal/yaw/control_velocity  # 偏航目标角速度输入接口，单位 rad/s，来自同轴角度环。
+    control: /gimbal/yaw/control_torque  # 偏航电机指令输出接口。硬件使用 GM6020 电压控制模式。
+    kp: 0.1  # 比例增益，决定当前误差对输出的影响。
+    ki: 0.0  # 积分增益，修正持续存在的误差；0.0 表示关闭积分项。
+    kd: 0.0  # 微分增益，根据相邻更新的误差变化修正输出；0.0 表示关闭微分项。
+    integral_min: -1800.0  # 积分累积下限，限制负向积分累积。
+    integral_max: 1800.0  # 积分累积上限，限制正向积分累积。
+    output_min: -1.2  # 偏航速度环电机指令的下限，采用驱动电压控制的等效标度。
+    output_max: 1.2  # 偏航速度环电机指令的上限，采用驱动电压控制的等效标度。
+    reset_on_invalid: true  # 速度目标或反馈失效时清空速度环历史，避免恢复后沿用旧积分。
+
+# GM6020 ID 1 的俯仰角度外环，将角度误差换成目标角速度。
+pitch_angle_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/control_angle_error  # 俯仰角度误差输入接口，单位 rad，来自 gimbal_controller。
+    control: /gimbal/pitch/control_velocity  # 俯仰目标角速度输出接口，单位 rad/s，连接同轴速度环的 setpoint。
+    kp: 9.0 # 比例增益，决定当前误差对输出的影响。
+    ki: 0.0  # 积分增益，修正持续存在的误差；0.0 表示关闭积分项。
+    kd: 0.0  # 微分增益，根据相邻更新的误差变化修正输出；0.0 表示关闭微分项。
+    output_limit_rpm: 30.0  # 俯仰目标角速度的双向上限，单位 rpm。组件内部换算为 rad/s。
+
+# GM6020 ID 1 的俯仰速度内环，根据速度误差计算电机指令。
+pitch_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/velocity_imu  # 俯仰实测角速度，取自上板 IMU 的 y 轴，单位 rad/s。
+    setpoint: /gimbal/pitch/control_velocity  # 俯仰目标角速度输入接口，单位 rad/s，来自同轴角度环。
+    control: /gimbal/pitch/control_torque  # 俯仰电机指令输出接口。硬件使用 GM6020 电压控制模式。
+    kp: 0.08  # 比例增益，决定当前误差对输出的影响。
+    ki: 0.0  # 积分增益，修正持续存在的误差；0.0 表示关闭积分项。
+    kd: 0.0  # 微分增益，根据相邻更新的误差变化修正输出；0.0 表示关闭微分项。
+    integral_min: -1800.0  # 积分累积下限，限制负向积分累积。
+    integral_max: 1800.0  # 积分累积上限，限制正向积分累积。
+    output_min: -1.2  # 俯仰速度环电机指令的下限，采用驱动电压控制的等效标度。
+    output_max: 1.2  # 俯仰速度环电机指令的上限，采用驱动电压控制的等效标度。
+    reset_on_invalid: true  # 速度目标或反馈失效时清空速度环历史，避免恢复后沿用旧积分。
+
+# 读取遥控、编码器和 IMU 反馈，并向 C 板发送电机指令。
 mini_infantry1_hardware:
   ros__parameters:
-    # board1 控制 GM6020 ID 1，board2 控制 GM6020 ID 2、M2006 和底盘，both 使用两块板。
-    # DR16 接当前启用板的 DBUS 口，双板模式接 board2。DT7 失联或两个拨杆均在下档时，所有电机零输出。
-    board_mode: "board2"
+    board_mode: "both"  # 板卡选择。board1 为俯仰板，board2 为偏航和底盘板，both 启用两块板。双板时 DR16 接 board2 的 DBUS。
 
-    # ID 1 电机所在 C 板的 USB 序列号。只有一块兼容 C 板时可留空自动选板。
-    board_serial: "D4-CDEA-E7A7-6B0C-CAFD-ED52-DF91"
-    # DT7 左摇杆前后控制俯仰，满杆时 ID 1 电机的目标转速大小（rpm）。
-    target_speed_rpm: 30.0
+    board_serial: "D4-CDEA-E7A7-6B0C-CAFD-ED52-DF91"  # 第一块 C 板的 USB 序列号，连接俯仰 GM6020 ID 1。单板且只有一块兼容 C 板时可留空自动选择。
+    pitch_motor_zero_point: 2796  # 俯仰接近水平时实测的编码器原始值（0～8191）。-1 取启动姿态为相对零位。
+    pitch_motor_reversed: true  # 实测下俯时编码器计数递减，反向后与上板 IMU 的俯仰正方向一致。
+    imu_bias_x: 0  # 上板陀螺仪 x 轴的手动偏置，单位为原始计数。
+    imu_bias_y: 0  # 上板陀螺仪 y 轴的手动偏置，单位为原始计数。
+    imu_bias_z: 0  # 上板陀螺仪 z 轴的手动偏置，单位为原始计数。
 
-    # ID 1 锁角外环，角度误差单位为 rad，输出为目标角速度（rad/s）。
-    angle_pid:
-      kp: 0.05
-      ki: 0.0
-      kd: 0.0
-
-    # ID 1 速度内环，速度误差单位为 rad/s，输出采用驱动的电压控制标度。
-    speed_pid:
-      kp: 0.08
-      ki: 0.0006
-      kd: 0.0
-      integral_min: -1800.0
-      integral_max: 1800.0
-      output_min: -1.2
-      output_max: 1.2
-
-    # DT7 左摇杆左右控制偏航（CAN1 GM6020 ID 2）。
+    # 第二块 C 板的连接设置，偏航 GM6020 ID 2 和四个底盘轮组接到这块板。
     motor_2:
-      # ID 2 所在 C 板的 USB 序列号。留空时，both 模式共用第一块板，board2 模式自动选唯一接入的板。
-      board_serial: "D4-64F9-ABFB-B780-6C7E-FF47-6E93"
-      # CAN1 可保留其他外设。0x1FF 组帧中，本组件给未分配的电机槽位发送零指令。
+      board_serial: "D4-64F9-ABFB-B780-6C7E-FF47-6E93"  # 第二块 C 板的 USB 序列号。启用底盘时必须指定；双独立板的序列号须不同。
 
-      # 满杆时云台相对外界的目标转速大小（rpm），填正数。
-      target_speed_rpm: 30.0
-
-      # 速度 PID，输入速度误差（rad/s），输出电压控制量。
-      # 摇杆回中后目标为相对外界 0 rpm，速度环根据车身 IMU 的角速度补偿转向。
-      speed_pid:
-        kp: 0.08
-        ki: 0.0006
-        kd: 0.0
-        integral_min: -1800.0  # 积分累积下限
-        integral_max: 1800.0  # 积分累积上限
-        # 速度环输出下限和上限，采用驱动的电压控制等效量。
-        output_min: -1.2
-        output_max: 1.2
-
-    # M2006 P36 + C610 接在第二块 C 板的 CAN1，使用 motor_2.board_serial 选板。
+    # 第二块 C 板上的 M2006 电机参数。
     m2006:
-      enabled: true  # 左上拨杆 S2 在下档且遥控允许输出时运行空载 M2006，其余档位输出零转矩。
-      # 须与 C610 实物设置一致。ID 5 使用 0x205 反馈，第二块板的 CAN1 上须由 C610 独占。
-      can_id: 5
-      target_speed_rpm: 150.0 # 减速箱输出轴目标转速，单位 rpm，填正数。
-      reversed: false  # 改为 true 反转。
-      torque_limit_nm: 1.2  # 速度 PID 的双向输出轴转矩指令上限，单位 N·m。
+      enabled: false  # 是否启用 M2006 控制。false 时停用该电机的控制。
+      can_id: 5  # M2006 驱动器的 CAN ID，须与实物一致。当前 ID 5 在第二块板的 CAN1 上使用 0x205 反馈。
+      target_speed_rpm: 150.0  # M2006 减速箱输出轴目标转速，单位 rpm，填正数。
+      reversed: false  # 是否反转 M2006 的电机方向。
+      torque_limit_nm: 1.2  # M2006 输出轴指令的双向转矩上限，单位 N·m，须在驱动允许范围内。
 
-      # 速度误差单位为 rad/s，PID 输出转矩指令。
+      # M2006 速度环，以输出轴速度误差（rad/s）计算转矩指令。
       speed_pid:
-        kp: 0.1
-        ki: 0.0
-        kd: 0.0
-        integral_min: -1000.0
-        integral_max: 1000.0
+        kp: 0.1  # 比例增益，决定当前误差对输出的影响。
+        ki: 0.0  # 积分增益，修正持续存在的误差；0.0 表示关闭积分项。
+        kd: 0.0  # 微分增益，根据相邻更新的误差变化修正输出；0.0 表示关闭微分项。
+        integral_min: -1000.0  # 积分累积下限，限制负向积分累积。
+        integral_max: 1000.0  # 积分累积上限，限制正向积分累积。
 
-    # 四个 M3508 + C620 共用第二块 C 板的 CAN1，通过 0x200 组帧控制。
+    # 第二块 C 板上的四个 M3508 + C620 设置。四轮指令通过 CAN1 的 0x200 帧发送。
     chassis:
-      enabled: true  # DT7 右摇杆控制平移，摇杆回中且车身对齐后锁角。
-      target_output_speed_rpm: 80.0  # 减速箱输出轴目标转速上限（rpm）。
-      # 每个 M3508 输出轴的双向转矩指令上限（N·m，0.0～6.0），修改后重启生效。
-      torque_limit_nm: 6.0
+      enabled: true  # 是否启用四轮底盘。正常时 DT7 右摇杆控制平移，回中且车身对齐后锁轮。
+      wheel_reversed: [true, true, true, true]  # 各轮是否反向，按 CAN ID 1～4 对应右前、左前、左后、右后。
 
+      # 底盘使用云台方向控制平移及转身的设置。
       yaw_follow:
-        enabled: true  # 右摇杆前推时以云台当前朝向作为前方。
-        rotate_chassis: true  # 底盘主动转身对齐云台，第二块 C 板的 IMU 提供车身转速补偿。
-        # 云台对齐底盘正前方时，填写日志 yaw encoder raw 的值（0~8191）。
-        # -1 表示零点待标定，此时底盘保持锁角。修改后重启。
-        zero_encoder_count: 8164
-        # 俯视云台左转时若编码器计数随角度增加填 1，减少填 -1（忽略跨零点的回绕）。
-        direction: 1
-        rotation_deadband_deg: 2.0  # 编码器测得的实际夹角进入此范围时停止主动对齐（度）。
-        rotation_restart_deg: 5.0  # 停止后，实际夹角达到这个值才重新转身（度）。
-        rotation_rate_damping: 0.25  # 用 IMU 实测角速度减小转身指令，抑制过冲。
-        max_rotation_speed_ratio: 0.9  # 原地转身时轮速最多使用输出轴转速上限的比例。
-        # 输入 GM6020 编码器测得的云台与车身夹角（rad），输出转身轮速比例。
+        enabled: true  # 是否以云台当前朝向为底盘平移的参考方向。
+        rotate_chassis: true  # 是否让底盘主动转向云台朝向。主动转向需要第二块 C 板的有效 IMU 数据。
+        zero_encoder_count: 8164  # 云台与底盘正前方对齐时的偏航编码器原始值（0～8191）。-1 表示待标定。
+        direction: 1  # 偏航电机方向标定。俯视左转时原始值递增填 1，递减填 -1，忽略编码器回绕。
+        rotation_deadband_deg: 2.0  # 进入该夹角范围时停止主动转向，单位度。范围为大于等于 0 且小于 180。
+        rotation_restart_deg: 5.0  # 停止后夹角达到此值时重新转向，单位度。须大于或等于停止阈值，且不超过 180。
+        rotation_rate_damping: 0.25  # 底盘转向阻尼系数。利用 IMU 测得的车身角速度抑制转向过冲，填非负数。
+        max_rotation_speed_ratio: 1.0  # 主动转向目标角速度占 chassis_controller.angular_velocity_max 的最大比例，范围大于 0 且不超过 1。
+        # 底盘对齐云台的 PID。输入实际偏航夹角（rad），输出归一化转向比例。
         rotation_pid:
-          kp: 1.6
-          ki: 0.0
-          kd: 0.0
-          integral_min: -1500.0
-          integral_max: 1500.0
+          kp: 3.5  # 比例增益，决定当前误差对输出的影响。
+          ki: 0.0  # 积分增益，修正持续存在的误差；0.0 表示关闭积分项。
+          kd: 0.0  # 微分增益，根据相邻更新的误差变化修正输出；0.0 表示关闭微分项。
+          integral_min: -1500.0  # 积分累积下限，限制负向积分累积。
+          integral_max: 1500.0  # 积分累积上限，限制正向积分累积。
 
-      # 底盘自身坐标系的四组轮向，用于将云台坐标系的指令分配到各轮。
-      # 按 CAN ID 1、2、3、4 排列，对应俯视图的右上、左上、左下、右下。
-      # 从输出轴朝机身看，1 为顺时针，-1 为逆时针。
-      motion_directions:
-        forward: [1, -1, -1, 1]
-        backward: [-1, 1, 1, -1]
-        left: [1, 1, -1, -1]
-        right: [-1, -1, 1, 1]
+# 把右摇杆位移和底盘对齐要求转换成底盘坐标系下的速度指令。
+chassis_controller:
+  ros__parameters:
+    gimbal_yaw_measurement: /chassis/gimbal_yaw/angle  # 底盘控制器读取的云台相对底盘偏航角接口，单位 rad。
+    translational_velocity_max: 0.8293  # 右摇杆满杆对应的底盘平移目标速度，单位 m/s。
+    angular_velocity_max: 2.5132  # 转向比例为 1 时的底盘目标角速度，单位 rad/s。
 
-      # 四轮共用 PID 参数，各轮独立计算。角度误差为 rad，输出目标角速度为 rad/s。
-      angle_pid:
-        kp: 0.1
-        ki: 0.0
-        kd: 0.0
-
-      # 速度误差为减速箱输出轴的 rad/s，输出为转矩指令。
-      speed_pid:
-        kp: 0.08
-        ki: 0.0006
-        kd: 0.0
-        integral_min: -200.0
-        integral_max: 200.0
+# 把底盘速度指令分配到四轮，并根据轮组反馈计算各轮转矩。
+omni_wheel_controller:
+  ros__parameters:
+    chassis_radius_x: 0.165  # 底盘中心到轮心的纵向距离，单位 m，即前后轮心距离的一半。
+    chassis_radius_y: 0.165  # 底盘中心到轮心的横向距离，单位 m，即横向轮距的一半。
+    wheel_radius: 0.07  # 全向轮有效半径，单位 m，用于车速与轮轴角速度换算。
+    wheel_speed_control: true  # true 时使用各轮速度闭环，停车时用角度外环锁轮；false 时走通用功率约束控制。
+    target_output_speed_rpm: 80.0  # 四个 M3508 减速箱输出轴的目标转速上限，单位 rpm，填正数。
+    torque_limit_nm: 6.0  # 各轮双向输出轴转矩指令上限，单位 N·m，须在驱动额定范围内。
+    # 锁轮角度外环。根据轮轴位置误差（rad）计算目标角速度。
+    angle_pid:
+      kp: 0.1  # 比例增益，决定当前误差对输出的影响。
+      ki: 0.0  # 积分增益，修正持续存在的误差；0.0 表示关闭积分项。
+      kd: 0.0  # 微分增益，根据相邻更新的误差变化修正输出；0.0 表示关闭微分项。
+    # 四轮速度内环。根据输出轴速度误差（rad/s）计算转矩指令。
+    speed_pid:
+      kp: 0.08  # 比例增益，决定当前误差对输出的影响。
+      ki: 0.0006  # 积分增益，修正持续存在的误差；0.0 表示关闭积分项。
+      kd: 0.0  # 微分增益，根据相邻更新的误差变化修正输出；0.0 表示关闭微分项。
+      integral_min: -200.0  # 积分累积下限，限制负向积分累积。
+      integral_max: 200.0  # 积分累积上限，限制正向积分累积。

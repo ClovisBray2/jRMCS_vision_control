@@ -71,6 +71,7 @@ public:
         publish_marker_ = get_parameter_or<bool>("publish_marker", true);
         marker_topic_ = get_parameter_or<std::string>("marker_topic", "/tag_aim/marker");
         optical_frame_ = get_parameter_or<std::string>("optical_frame", "camera");
+        use_camera_origin_ = get_parameter_or<bool>("use_camera_origin", false);
 
         register_input("/tf", tf_);
         register_output("/tag_aim/should_control", should_control_, false);
@@ -122,15 +123,14 @@ public:
             (Eigen::Matrix3d() << 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0).finished();
         const Eigen::Vector3d p_camera_link = kOpticalToCameraLink * target->position_optical;
 
-        // 世界系（odom_imu）下：枪口指向标签的方向 = 标签位置 - 枪口原点位置。
-        // 用枪口而不是相机原点，消除相机相对枪口 / pitch 轴的安装平移带来的固定偏角。
         using namespace rmcs_description;
         const auto p_target_odom =
             fast_tf::cast<OdomImu>(CameraLink::Position{ p_camera_link }, *tf_);
-        const auto p_muzzle_odom =
-            fast_tf::cast<OdomImu>(MuzzleLink::Position{ Eigen::Vector3d::Zero() }, *tf_);
+        const auto p_origin_odom = use_camera_origin_
+            ? fast_tf::cast<OdomImu>(CameraLink::Position{ Eigen::Vector3d::Zero() }, *tf_)
+            : fast_tf::cast<OdomImu>(MuzzleLink::Position{ Eigen::Vector3d::Zero() }, *tf_);
 
-        Eigen::Vector3d direction = *p_target_odom - *p_muzzle_odom;
+        Eigen::Vector3d direction = *p_target_odom - *p_origin_odom;
         const double norm = direction.norm();
         if (!std::isfinite(norm) || norm < 1e-6) {
             *should_control_ = false;
@@ -259,6 +259,7 @@ private:
     std::string marker_topic_ = "/tag_aim/marker";
     std::string optical_frame_ = "camera";
     bool optical_frame_warned_ = false;
+    bool use_camera_origin_ = false;
 
     rmcs_executor::Component::InputInterface<rmcs_description::Tf> tf_;
     rmcs_executor::Component::OutputInterface<bool> should_control_;

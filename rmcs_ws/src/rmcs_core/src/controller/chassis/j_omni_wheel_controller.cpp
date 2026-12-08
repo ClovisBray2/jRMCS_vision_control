@@ -1,8 +1,10 @@
 #include <cmath>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <numbers>
+#include <optional>
 
 #include <eigen3/Eigen/Dense>
 #include <eigen3/Eigen/Geometry>
@@ -38,6 +40,11 @@ public:
         get_parameter("spinning_bias_adjust", spinning_bias_adjust_);
         get_parameter("spinning_bias_coefficient", spinning_bais_coefficient_);
         power_limit_default_ = get_parameter_or("power_limit_default", 45.0);
+        if (get_parameter_or("wheel_speed_control", false)) {
+            wheel_drive_.emplace(*this);
+            if (!(wheel_radius_ > 0.0 && chassis_radius_x_ > 0.0 && chassis_radius_y_ > 0.0))
+                throw std::invalid_argument("Wheel and chassis radii must be positive");
+        }
 
         register_input("/chassis/left_front_wheel/max_torque", wheel_motor_max_control_torque_);
 
@@ -73,6 +80,12 @@ public:
             get_logger(), "Max control torque of wheel motor: %.f",
             *wheel_motor_max_control_torque_);
 
+        if (wheel_drive_) {
+            if (wheel_drive_->torque_limit > *wheel_motor_max_control_torque_)
+                throw std::invalid_argument("torque_limit_nm exceeds the wheel motor rating");
+            return;
+        }
+
         // No referee system and no supercap: fall back to the configured fixed
         // power limit instead of requiring a producer for the interface.
         if (!power_limit_.ready()) {
@@ -93,8 +106,10 @@ public:
         if (wheel_alive_protecter_.tick())
             wheel_enable_ = true;
 
-        if (std::isnan(chassis_control_velocity_->vector[0]) || !wheel_enable_) {
+        if (!chassis_control_velocity_->vector.allFinite() || !wheel_enable_) {
             reset_all_controls();
+            if (wheel_drive_)
+                wheel_drive_->reset();
             return;
         }
 
@@ -107,6 +122,12 @@ public:
             *left_front_velocity_, *left_back_velocity_,  //
             *right_back_velocity_, *right_front_velocity_ //
         };
+
+        if (wheel_drive_) {
+            publish_wheel_torques(wheel_drive_->update(
+                inverse_kinematics(chassis_control_velocity_->vector), wheel_velocities));
+            return;
+        }
 
         const auto chassis_velocity = calculate_chassis_velocity(wheel_velocities);
         auto chassis_control_torque = calculate_chassis_control_torque(chassis_velocity);
@@ -121,13 +142,81 @@ public:
         const auto wheel_control_torques =
             calculate_wheel_control_torques(chassis_control_torque, wheel_pid_torques);
 
-        *left_front_control_torque_ = wheel_control_torques[0];
-        *left_back_control_torque_ = wheel_control_torques[1];
-        *right_back_control_torque_ = wheel_control_torques[2];
-        *right_front_control_torque_ = wheel_control_torques[3];
+        publish_wheel_torques(wheel_control_torques);
     }
 
 private:
+    // Output-shaft speed loops for bases using wheel encoders for stationary position hold.
+    struct WheelSpeedControl {
+        explicit WheelSpeedControl(JOmniWheelController& node)
+            : max_speed{
+                  node.get_parameter("target_output_speed_rpm").as_double()
+                  * (2.0 * std::numbers::pi / 60.0)}
+            , torque_limit{node.get_parameter("torque_limit_nm").as_double()} {
+            if (!std::isfinite(max_speed) || max_speed <= 0.0 || !std::isfinite(torque_limit)
+                || torque_limit < 0.0)
+                throw std::invalid_argument("Invalid wheel speed or torque limit");
+            auto angle = pid::make_pid_calculator(node, "angle_pid.");
+            auto speed = pid::make_pid_calculator(node, "speed_pid.");
+            if (!(angle.integral_min <= angle.integral_max
+                  && speed.integral_min <= speed.integral_max))
+                throw std::invalid_argument("Invalid wheel PID integral limits");
+            angle.output_min = -max_speed;
+            angle.output_max = max_speed;
+            speed.output_min = -torque_limit;
+            speed.output_max = torque_limit;
+            angle_pid.fill(angle);
+            speed_pid.fill(speed);
+            constexpr std::array names{"left_front", "left_back", "right_back", "right_front"};
+            for (size_t i = 0; i < names.size(); ++i)
+                node.register_input(
+                    std::string{"/chassis/"} + names[i] + "_wheel/angle", angles[i]);
+        }
+
+        void reset() {
+            holding = false;
+            for (auto& pid : speed_pid)
+                pid.reset();
+            last_direction.fill(0);
+        }
+
+        Eigen::Vector4d update(Eigen::Vector4d target, const Eigen::Vector4d& measured) {
+            const bool hold = target.isZero();
+            target /= std::max(1.0, target.cwiseAbs().maxCoeff() / max_speed);
+            Eigen::Vector4d torque;
+            for (size_t i = 0; i < angles.size(); ++i) {
+                const int direction = (target[i] > 1e-12) - (target[i] < -1e-12);
+                if (hold != holding || direction != last_direction[i]) {
+                    speed_pid[i].reset();
+                    if (hold) {
+                        hold_angle[i] = *angles[i];
+                        angle_pid[i].reset();
+                    }
+                }
+                const double speed =
+                    hold ? angle_pid[i].update(hold_angle[i] - *angles[i]) : target[i];
+                torque[i] = speed_pid[i].update(speed - measured[i]);
+                last_direction[i] = direction;
+            }
+            holding = hold;
+            return torque;
+        }
+
+        const double max_speed, torque_limit;
+        std::array<InputInterface<double>, 4> angles;
+        std::array<pid::PidCalculator, 4> angle_pid, speed_pid;
+        std::array<int, 4> last_direction{};
+        Eigen::Vector4d hold_angle = Eigen::Vector4d::Zero();
+        bool holding = false;
+    };
+
+    void publish_wheel_torques(const Eigen::Vector4d& torques) {
+        *left_front_control_torque_ = torques[0];
+        *left_back_control_torque_ = torques[1];
+        *right_back_control_torque_ = torques[2];
+        *right_front_control_torque_ = torques[3];
+    }
+
     struct ChassisControlTorque {
         Eigen::Vector2d torque;
         Eigen::Vector2d lambda;
@@ -190,6 +279,10 @@ private:
 
     Eigen::Vector4d calculate_wheel_pid_torques(
         const Eigen::Vector4d& wheel_velocities, const Eigen::Vector3d& chassis_velocity) {
+        return wheel_velocity_pid_.update(inverse_kinematics(chassis_velocity) - wheel_velocities);
+    }
+
+    Eigen::Vector4d inverse_kinematics(const Eigen::Vector3d& chassis_velocity) const {
         const auto& [x, y, z] = chassis_velocity;
         double a_plus_b = chassis_radius_x_ + chassis_radius_y_;
         Eigen::Vector4d wheel_control_velocity = {
@@ -199,7 +292,7 @@ private:
             +x + y + a_plus_b * z,                        //
         };
         wheel_control_velocity *= -1 / (std::numbers::sqrt2 * wheel_radius_);
-        return wheel_velocity_pid_.update(wheel_control_velocity - wheel_velocities);
+        return wheel_control_velocity;
     }
 
     Eigen::Vector3d constrain_chassis_control_torque(
@@ -298,6 +391,7 @@ private:
     double spinning_bais_coefficient_ = 0.0;
 
     double power_limit_default_ = 45.0;
+    std::optional<WheelSpeedControl> wheel_drive_;
 
     InputInterface<double> wheel_motor_max_control_torque_;
 
