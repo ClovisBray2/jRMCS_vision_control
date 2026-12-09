@@ -1,0 +1,20 @@
+#!/bin/bash
+# 包含硬件的整体闭环时间检测（full-loop-test）。
+#
+# 检查并直接用时间戳测量：
+#   1. C 板在位（按 robot 配置里 board_serial_* 序列号查 USB 设备）；
+#   2. rmcs_executor 在跑（launch-rmcs 已启动）；
+#   3. 相机画面能收到；
+#   4. 相机图像时间轴：帧率 / 帧间隔 / 最大间隔 / 时间戳单调性 / 端到端延迟；
+#      若 tag_detect 在跑，顺带打印识别链路 hop 延迟。
+# 任一项缺失（相机未连接、C 板未连接、executor 未运行）→ 直接报错并停止。
+#
+# 用法:
+#   full-loop-test                        # robot 取 $RMCS_ROBOT_TYPE（set-robot 选的那个）
+#   full-loop-test --robot dual-sentry    # 显式指定配置
+#   full-loop-test --duration 10
+#
+# 前置: 另一个终端 set-robot <配置> && launch-rmcs（相机 + C 板 + executor 都在线）。
+source ~/env_setup.bash
+ROOT="${RMCS_PATH:-/workspaces/RMCS}"
+exec python3 "${ROOT}/rmcs_ws/src/closed_loop_test/scripts/full_loop_test.py" "$@"
