@@ -14,7 +14,7 @@ executor 没启动——都会立即停止并打印原因。
 
 ```bash
 # 1. 相机时间戳闭环（只需相机在出图）
-set-robot dual-sentry-tag-test && launch-rmcs   # 另一终端
+set-robot dual-infantry && launch-rmcs   # 另一终端
 camera-loop-test
 camera-loop-test --duration 10
 
