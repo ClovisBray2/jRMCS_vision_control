@@ -17,7 +17,6 @@ camera_preview:
   ros__parameters:
     input_topic: "/gimbal/auto_aim/camera_frame"
     output_topic: "/camera/image_raw"
-    # 直播预览：720x540 @ 30fps（比全分辨率 4.6MB/帧 轻得多，帧率更稳、延迟更低）
-    # 标签识别用 720p 也够用；需要更高分辨率时改 scale: 1
-    preview_fps: 30.0
-    scale: 2
+    # 标签检测够用：360x270 @15fps，避免 1.1MB 原图把采集线程拖到 ~4Hz
+    preview_fps: 15.0
+    scale: 4

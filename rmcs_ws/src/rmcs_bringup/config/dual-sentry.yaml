@@ -167,9 +167,9 @@ gimbal_controller:
       - /gimbal/top_yaw
       - /gimbal/bottom_yaw
 
-    # 视觉标签瞄准：false = 看到标签就自动接管云台（装车验证用）；
+    # 视觉标签瞄准：false = 看到标签就自动接管云台（仅装车验证用）；
     # true = 需要按住右键/右拨杆 UP 才接管（与装甲板自瞄一致，实弹/比赛时更安全）。
-    tag_aim_requires_remote: false
+    tag_aim_requires_remote: true
 
 dual_yaw_controller:
   ros__parameters:

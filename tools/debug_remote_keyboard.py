@@ -32,6 +32,7 @@ import tty
 
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from std_msgs.msg import Bool, Float64
 
 # 终端按住一个键会以约 30Hz 连续重复发送同一个字符。
@@ -39,12 +40,17 @@ from std_msgs.msg import Bool, Float64
 # 只有停止按键（静默）之后的下一次按键才会被接受，
 # 从而保证"按一下 = 切换一次"，按住不放不会来回翻转。
 KEY_QUIET_SEC = 0.25
+# w/s/a/d 的"按一下 = 走一步"消抖：按住时的自动重复字符会不断刷新窗口，
+# 因此按住只算一次，松开再按才会走下一步。
+KEY_STEP_DEBOUNCE_SEC = 0.12
 STOP_HOLD_SEC = 0.30
 # pitch 摇杆值：0.1 → 约 0.4 rad/s 的目标角速度
 PITCH_AXIS_VALUE = 0.1
 PITCH_HOLD_SEC = 0.30
-YAW_AXIS_VALUE = 0.1
-YAW_HOLD_SEC = 0.30
+# yaw 用 0.1 时目标只有 0.4 rad/s，叠加 0.25 N·m 限幅和静摩擦几乎推不动，
+# 调到 0.3（约 1.2 rad/s），按住 0.4 s 约转 20°+，肉眼可见。
+YAW_AXIS_VALUE = 0.3
+YAW_HOLD_SEC = 0.40
 
 # 状态变化时连发几次，避免 best_effort 订阅在握手瞬间丢掉单帧
 BURST_COUNT = 3
@@ -54,15 +60,21 @@ BURST_GAP_SEC = 0.05
 class KeyRemote(Node):
     def __init__(self):
         super().__init__('debug_remote_keyboard')
-        self.friction_pub = self.create_publisher(Bool, '/debug/remote/friction', 1)
-        self.attack_pub = self.create_publisher(Bool, '/debug/remote/attack', 1)
-        self.stop_pub = self.create_publisher(Bool, '/debug/remote/stop', 1)
-        self.pitch_pub = self.create_publisher(Float64, '/debug/remote/joystick_pitch', 1)
-        self.yaw_pub = self.create_publisher(Float64, '/debug/remote/joystick_yaw', 1)
+        # DebugRemote 的订阅是 BEST_EFFORT，发布端必须匹配；否则松手后的 0 可能被丢掉，
+        # 摇杆会停在最后的非零值（实测会导致目标一直移动）。
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST, depth=1)
+        self.friction_pub = self.create_publisher(Bool, '/debug/remote/friction', qos)
+        self.attack_pub = self.create_publisher(Bool, '/debug/remote/attack', qos)
+        self.stop_pub = self.create_publisher(Bool, '/debug/remote/stop', qos)
+        self.pitch_pub = self.create_publisher(Float64, '/debug/remote/joystick_pitch', qos)
+        self.yaw_pub = self.create_publisher(Float64, '/debug/remote/joystick_yaw', qos)
 
         self.friction = False
         self.attack = False
         self.accept_after = 0.0
+        self.last_step = {}
         self.stop_until = 0.0
         self.pitch_axis = 0.0
         self.pitch_until = 0.0
@@ -134,19 +146,40 @@ class KeyRemote(Node):
         print('全部停止')
         self.burst()
 
-    def pitch_up(self, now):
-        self.pitch_axis = PITCH_AXIS_VALUE
-        self.pitch_until = now + PITCH_HOLD_SEC
+    def step_accepted(self, key, now):
+        """按一下 = 一步。按住时自动重复的字符只会刷新窗口，不会重复触发。"""
+        if now - self.last_step.get(key, 0.0) < KEY_STEP_DEBOUNCE_SEC:
+            self.last_step[key] = now
+            return False
+        self.last_step[key] = now
+        return True
 
-    def pitch_down(self, now):
+    def pitch_up(self, now):
+        if not self.step_accepted('w', now):
+            return
+        print('pitch ↑')
+        # DebugRemote::set_joystick_pitch 内部会再取反一次，这里发负值才能让 W = 抬枪
         self.pitch_axis = -PITCH_AXIS_VALUE
         self.pitch_until = now + PITCH_HOLD_SEC
 
+    def pitch_down(self, now):
+        if not self.step_accepted('s', now):
+            return
+        print('pitch ↓')
+        self.pitch_axis = PITCH_AXIS_VALUE
+        self.pitch_until = now + PITCH_HOLD_SEC
+
     def yaw_left(self, now):
+        if not self.step_accepted('a', now):
+            return
+        print('yaw ←')
         self.yaw_axis = YAW_AXIS_VALUE
         self.yaw_until = now + YAW_HOLD_SEC
 
     def yaw_right(self, now):
+        if not self.step_accepted('d', now):
+            return
+        print('yaw →')
         self.yaw_axis = -YAW_AXIS_VALUE
         self.yaw_until = now + YAW_HOLD_SEC
 
@@ -158,7 +191,7 @@ def main():
     old_attr = termios.tcgetattr(fd)
     tty.setcbreak(fd)
     print('v = 开/关摩擦轮    b = 开始/停止出弹    w/s = pitch    a/d = yaw    0 = 全部停止    Ctrl-C = 退出')
-    print('（v/b/0 按一下切换一次；w/s/a/d 按住才动，松开自动停止）')
+    print('（全部按键都是"按一下走一步"；w/s/a/d 按住不会连续动，松开再按才走下一步）')
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=0.0)
@@ -187,10 +220,13 @@ def main():
         node.pitch_axis = 0.0
         node.yaw_axis = 0.0
         for _ in range(20):
-            node.stop_pub.publish(Bool(data=True))
-            node.pitch_pub.publish(Float64(data=0.0))
-            node.yaw_pub.publish(Float64(data=0.0))
-            rclpy.spin_once(node, timeout_sec=0.01)
+            try:
+                node.stop_pub.publish(Bool(data=True))
+                node.pitch_pub.publish(Float64(data=0.0))
+                node.yaw_pub.publish(Float64(data=0.0))
+                rclpy.spin_once(node, timeout_sec=0.01)
+            except Exception:
+                break   # Ctrl-C 时上下文可能已失效，别再刷 traceback
         termios.tcsetattr(fd, termios.TCSADRAIN, old_attr)
         node.destroy_node()
         rclpy.shutdown()

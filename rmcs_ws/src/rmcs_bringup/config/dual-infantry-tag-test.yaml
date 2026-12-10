@@ -1,0 +1,301 @@
+# =============================================================================
+# dual-infantry-tag-test.yaml —— 标签瞄准链路测试（视觉只识别标签时用）
+#   ros2 launch rmcs_bringup rmcs.launch.py robot:=dual-infantry-tag-test
+#
+# 链路：
+#   Hik 相机 -> auto_aim_capturer -> camera_preview(/camera/image_raw)
+#            -> tag_detect.py(/tag_detect/markers)
+#            -> TagAimComponent(/tag_aim/control_direction)
+#            -> SimpleGimbalController -> 云台对准标签
+#
+# 运行前：
+#   1. 接好 Hik 相机（lsusb 能看到 Hikrobot）
+#   2. 另开终端：python3 rmcs_ws/src/rmcs_camera_preview/scripts/tag_detect.py \
+#                    --ros-args -p marker_size:=0.12 -p max_rate:=60.0
+#      注意：max_rate 必须高于实际图像帧率（相机约 30 fps）。
+#      设成 15 会和 18 Hz 图像流"隔帧丢一半"，实际只处理 9~10 Hz。
+#   3. 打印 A4 标签（DICT_4X4_50, id 0, 黑边 12cm）
+#
+# 安全限幅与 pitch-yaw 测试配置相同：pitch ±0.8、top yaw ±0.5、bottom 0.8 N·m
+# 键盘：python3 tools/debug_remote_keyboard.py，0 = 全部停止
+# =============================================================================
+
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::DualInfantry -> dual_infantry_hardware
+
+      # 标签瞄准链路必须放在 gimbal_controller 之前：
+      # gimbal_controller 用可选输入（register_input(..., false)）订阅
+      # /tag_aim/should_control 和 /tag_aim/control_direction；
+      # 如果 tag_aim 后构造，可选输入绑定时还看不到输出，会一直保持未就绪。
+      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      - rmcs::CameraPreviewComponent -> camera_preview
+      - rmcs::TagAimComponent -> tag_aim
+
+      - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
+      - rmcs_core::controller::gimbal::DualYawSolver -> dual_yaw_solver
+      - rmcs_core::controller::gimbal::SmcDualYawController -> dual_yaw_controller
+
+      - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_err_pid_controller
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
+      # 测试专用摩擦前馈（与 pitch-only 配置相同，消除低速起步的“停-窜”抖动）
+      - rmcs_core::controller::pid::FrictionFeedforward -> pitch_friction_feedforward
+
+      # 只提供 /chassis/control_mode 和 /chassis/is_spinning_forward
+      - rmcs_core::controller::chassis::KeyboardChassisTeleop -> chassis_controller
+
+      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+
+
+value_broadcaster:
+  ros__parameters:
+    publish_divider: 10
+    forward_list:
+      # pitch
+      - /gimbal/pitch/raw_angle
+      - /gimbal/pitch/angle
+      - /gimbal/pitch/velocity_filtered
+      # 诊断用：IMU 的 pitch 速度（控制内部本来就用它）
+      - /gimbal/pitch/velocity_imu
+      - /gimbal/pitch/control_angle_error
+      - /gimbal/pitch/control_velocity
+      - /gimbal/pitch/control_torque
+      - /gimbal/pitch/torque
+      # 前馈力矩（仅测试）
+      - /gimbal/pitch/friction_feedforward
+      - /gimbal/pitch/error_code
+      # yaw
+      - /gimbal/yaw/control_angle_error
+      - /gimbal/yaw/angle
+      - /gimbal/yaw/velocity
+      - /gimbal/yaw/velocity_imu
+      - /debug/top_board/imu_yaw
+      - /gimbal/top_yaw/angle
+      - /gimbal/top_yaw/velocity
+      - /gimbal/top_yaw/target_angle_error
+      - /gimbal/top_yaw/target_angle_velocity
+      - /gimbal/top_yaw/control_torque
+      - /gimbal/bottom_yaw/angle
+      - /gimbal/bottom_yaw/velocity
+      # 诊断 bottom SMC 用：EKF 估计的云台绝对角速度
+      - /gimbal/bottom_yaw/estimated_velocity
+      - /gimbal/bottom_yaw/target_angle_error
+      - /gimbal/bottom_yaw/target_angle_velocity
+      - /gimbal/bottom_yaw/control_torque
+      - /debug/sliding_value
+
+
+dual_infantry_hardware:
+  ros__parameters:
+    board_serial_top_board: "D4-2EEA-E236-F8E4-62C8-9974-F3A5"
+    board_serial_bottom_board: "D4-7C74-3B6F-7B82-B341-E573-0470"
+
+    debug_remote_enable: true
+
+    bottom_yaw_motor_zero_point: 6705
+    top_yaw_motor_zero_point: 7850
+    pitch_motor_zero_point: 29524
+
+    imu_bias_x: 3
+    imu_bias_y: 8
+    imu_bias_z: 2
+
+    camera_sync_gpio_channel: -1
+
+
+gimbal_controller:
+  ros__parameters:
+    shift_control_clamp: 0.0045
+
+    # 开机先等 TF/IMU 稳定（约 1.5 s），否则首帧目标会被锁存成世界系 +X，
+    # yaw 会去追一个差 180° 的假目标 -> "Top yaw angle is near limit" 刷屏 + 持续转。
+    startup_delay_sec: 1.5
+    startup_hold_current: true
+
+    upper_limit: -0.28
+    lower_limit: 0.35
+
+    joystick_left_bias_y: 0.0
+    joystick_left_bias_x: 0.0
+
+    depond_motors:
+      - /gimbal/pitch
+      - /gimbal/top_yaw
+      - /gimbal/bottom_yaw
+
+    yaw_upper_limit: 1000000.0
+    yaw_lower_limit: -1000000.0
+
+    # 标签测试：看到标签就自动接管云台（无需按住右键）。
+    # 正式比赛建议改回 true，或按队伍策略决定。
+    tag_aim_requires_remote: false
+
+
+dual_yaw_solver:
+  ros__parameters:
+    # top yaw 的误差配额：45° -> 60°（π/3）。
+    # v2 实车的 DualYawController 是硬编码 π/3，v3 迁移时缩成了 45°；
+    # 实车视频里 top yaw 的活动范围更大指的就是这一档。超过 60° 的部分仍交给 bottom。
+    top_yaw_limit: 1.0472
+    spin_angle_bias: 0.0
+
+
+dual_yaw_controller:
+  ros__parameters:
+    # top yaw 角度环：误差 -> 期望角速度
+    # 键盘大幅打 yaw 的实测：误差 25° 时 top 只动了约 11°，
+    # 因为 bottom 抢先把误差吃掉、而 top 增益太低跟不上。
+    # 往比赛值（kp 18 / 限速 ±6 / 速度环 1.0 / 力矩 1.5）靠一档：
+    # kp 6->10、限速 ±1.0->±2.0、速度环 kp 0.5->1.0、力矩 ±1.0->±1.5。
+    top_yaw_angle_kp: 10.0
+    top_yaw_angle_ki: 0.0
+    top_yaw_angle_kd: 0.0
+    top_yaw_angle_integral_min: -2.0
+    top_yaw_angle_integral_max: 2.0
+    top_yaw_angle_output_min: -2.0
+    top_yaw_angle_output_max: 2.0
+
+    # top yaw 速度环：速度误差 -> 力矩
+    # 1.0 时实测 top 力矩仍以约 25~29 次/秒翻转（±0.5，角度峰峰值约 1.4°）。
+    # 速度环 kp 1.0 会重新引入 25~29 Hz 的力矩翻转：
+    # 实测 follow_trace6 t≈597s（标签 0.4m）0.5s 内 top/bottom 共翻转 13 次，
+    # 角度几乎不动，属于纯力矩抖。行程提升主要靠角度环 kp=10/限速 2.0，
+    # 速度环退回已验证稳定的 0.5。
+    top_yaw_velocity_kp: 0.5
+    top_yaw_velocity_ki: 0.0
+    top_yaw_velocity_kd: 0.0
+    top_yaw_velocity_integral_min: -1.5
+    top_yaw_velocity_integral_max: 1.5
+    top_yaw_velocity_output_min: -1.5
+    top_yaw_velocity_output_max: 1.5
+    # top 速度反馈一阶低通系数（@1kHz，0.2 ≈ 31Hz 截止），削掉 1 rpm 量化抖动
+    top_yaw_velocity_filter_alpha: 0.2
+
+    # bottom yaw SMC：直接输出力矩
+    bottom_yaw_smc_c: 3.0
+    bottom_yaw_smc_k: 1.5
+    bottom_yaw_smc_epsilon: 0.3
+    bottom_yaw_smc_phi: 0.1
+    bottom_yaw_inertia: 0.5
+    # 比赛配置为 2.0；0.65m 测试中曾顶到 0.8 限幅，这里放到 1.5 做试验。
+    bottom_yaw_max_torque: 1.5
+    bottom_yaw_accel_ff_alpha: 0.3
+
+    # SMC 积分清零/告警阈值，必须大于 solver 的 top_yaw_limit（1.0472），
+    # 否则 top 还没用到 60° 就被判成"near limit"。
+    top_yaw_angle_limit: 1.2
+
+
+pitch_angle_err_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/control_angle_error
+    control: /gimbal/pitch/control_velocity
+    # 近距离标签跟踪：6.0 -> 8.0，让小误差更快转成速度指令，
+    # 配合下面 0.35 N·m 的摩擦前馈，缩短静摩擦死区里的等待。
+    kp: 8.0
+    ki: 0.0
+    kd: 1.5
+    integral_min: -5.0
+    integral_max: 5.0
+    output_min: -1.5
+    output_max: 1.5
+    integral_split_min: -0.5
+    integral_split_max: 0.5
+
+
+pitch_velocity_pid_controller:
+  ros__parameters:
+    # 与已修复/验证过的单轴配置一致（IMU 取 x 轴、安装旋转已修正）
+    measurement: /gimbal/pitch/velocity_imu
+    setpoint: /gimbal/pitch/control_velocity
+    control: /gimbal/pitch/control_torque
+    # 摩擦前馈：按速度指令方向补 ±0.25 N·m（死区 0.02 rad/s）
+    feedforward: /gimbal/pitch/friction_feedforward
+    kp: 1.2
+    ki: 0.0
+    kd: 15.0
+    integral_min: -2.0
+    integral_max: 2.0
+    # 诊断用安全限幅（比赛为 ±1.5）
+    output_min: -0.8
+    output_max: 0.8
+    integral_split_min: -2.0
+    integral_split_max: 2.0
+
+
+# 摩擦前馈 + 重力补偿（测试专用）：
+# - bias：常值向下力矩，抵消重心靠后造成的枪口上仰（正 = 向下）
+# - torque_positive/negative：向下/向上运动时的摩擦前馈，向上时重力帮忙所以更小
+pitch_friction_feedforward:
+  ros__parameters:
+    input: /gimbal/pitch/control_velocity
+    output: /gimbal/pitch/friction_feedforward
+    deadband: 0.02
+    # 兼容旧参数：未显式给 torque_positive/negative 时用这个值
+    torque: 0.30
+    # 再加一档：向下合计约 0.68 N·m（bias 0.28 + torque_positive 0.40），
+    # 总力矩上限约 1.48，接近比赛/硬件 1.5。若向下过冲，先把 bias 降回 0.24。
+    bias: 0.28
+    torque_positive: 0.40
+    torque_negative: 0.16
+    smoothing: 0.1
+
+
+# 相机采集：Hik 相机 -> /gimbal/auto_aim/camera_frame（进程内事件）
+# 60fps 时 executor 反复报 QueuedEventInputInterface 丢帧（每次 11~12 帧），
+# 说明生产速度超过下游消费速度；降到 30fps 减半事件压力。
+# 不设置 imu_snapshot_topic，沿用默认 /gimbal/auto_aim/imu_snapshot：
+#   dual-infantry 硬件会提供该事件，tag 链路不用它，但保留不影响功能。
+auto_aim_capturer:
+  ros__parameters:
+    use_hardware_sync: false
+    framerate: 30.0
+
+
+# 相机帧转 ROS 图像，供 tag_detect.py 订阅
+camera_preview:
+  ros__parameters:
+    input_topic: "/gimbal/auto_aim/camera_frame"
+    output_topic: "/camera/image_raw"
+    # 标签检测够用：360x270，避免 1.1MB 原图把采集线程拖慢
+    # 60 表示"不额外限速"（相机本身约 30 fps）：
+    # 之前设 30 会和 30 fps 相机抖动混叠，实际只发 18 Hz，
+    # 再被 tag_detect 的 max_rate=15 每帧间隔卡掉一半，最终只处理约 9-10 Hz。
+    preview_fps: 60.0
+    scale: 4
+
+
+# 标签瞄准：/tag_detect/markers -> /tag_aim/{should_control,control_direction}
+tag_aim:
+  ros__parameters:
+    markers_topic: "/tag_detect/markers"
+    # 只瞄准 id=0 的真标签。环境里会误检到 id=17/37 的假标签，
+    # 没有真标签时必须限定 id，否则云台会去追假目标。
+    target_id: 0
+    min_distance: 0.2
+    max_distance: 8.0
+    # 指数平滑系数 越大越跟手，越小越稳。
+    # 0.7 时手持微颤（方向每 50ms 中位变化 1.7°）会被 top kp=10 放大成可见抖，
+    # 降到 0.5：时间常数约 60ms，跟手度够用，噪声幅度减半。
+    smoothing: 0.5
+    # 0.5° 太小，几乎滤不掉手抖；1.0° 在 1m 处约 1.7cm，不影响瞄准。
+    deadband_deg: 1.0
+    # 漏检保持时间：太长会在视觉断掉后继续顶着 1 秒前的旧方向，
+    # 新帧一来目标跳变 -> 云台甩一下。缩到 0.5 s，兼顾覆盖短暂漏检与及时松手。
+    release_timeout: 0.5
+    # ArUco 单标记在 0.3~0.5 m 会有位姿跳变；限制方向变化速度，
+    # 避免一次错误位姿把云台甩出十几度。0 表示不限速。
+    max_direction_rate_deg: 120.0
+    publish_marker: true
+    marker_topic: "/tag_aim/marker"
+    optical_frame: "camera"
+
+
+# 只为满足 dual_yaw_solver 的必需输入，速度限幅 0 保证底盘不动
+chassis_controller:
+  ros__parameters:
+    translational_velocity_max: 0.0
+    angular_velocity_max: 0.0
+    command_timeout: 0.5

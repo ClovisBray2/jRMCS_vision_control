@@ -251,13 +251,24 @@ private:
                 *debug_imu_pitch_ = std::asin(std::clamp(-rotation(2, 0), -1.0, 1.0));
                 *debug_imu_yaw_ = std::atan2(rotation(1, 0), rotation(0, 0));
 
+                // 上板 IMU 的实测安装是"倒装 + 绕竖轴 90°"：pitch 关节转动时响应的是
+                // 陀螺仪 x 轴（gx），且关节转 0.52 rad 时求解器的 pitch 误差只变 0.0095 rad
+                // （反馈基本开环）。因此安装旋转必须是 R_z(90°)·R_x(π)：
+                //   IMU x -> PitchLink y（俯仰轴）, IMU y -> PitchLink x, IMU z -> -PitchLink z。
+                // 只补 R_x(π) 会把求解器的"俯仰轴"错当成另一根轴，目标是开环的。
                 tf_->set_transform<rmcs_description::PitchLink, rmcs_description::OdomImu>(
-                    gimbal_imu_pose.conjugate());
+                    Eigen::AngleAxisd{std::numbers::pi / 2, Eigen::Vector3d::UnitZ()}
+                    * Eigen::AngleAxisd{std::numbers::pi, Eigen::Vector3d::UnitX()}
+                    * gimbal_imu_pose.conjugate());
                 tf_->set_transform<rmcs_description::BaseLink, rmcs_description::RawImu>(
                     gimbal_imu_pose);
 
-                *gimbal_yaw_velocity_imu_ = imu_gz_velocity_filter_.update(gyro_body.z());
-                *gimbal_pitch_velocity_imu_ = imu_gy_velocity_filter_.update(gyro_body.y());
+                // 倒装只影响 y/z：yaw（竖轴）取 -gz，pitch 轴就是 IMU 的 x 轴。
+                // 实测：pitch 关节以 +0.22 rad/s 转动时，gx = +0.22（与编码器速度同号同幅），
+                // gy/gz 只有噪声级响应。原先用 -gy 测 pitch，速度环拿到的是反向、
+                // 无关轴的反馈，会直接形成正反馈（kd=0 也会自激）。
+                *gimbal_yaw_velocity_imu_ = -imu_gz_velocity_filter_.update(gyro_body.z());
+                *gimbal_pitch_velocity_imu_ = imu_gx_velocity_filter_.update(gyro_body.x());
 
                 *debug_gyro_x_ = gyro_body.x();
                 *debug_gyro_y_ = gyro_body.y();
@@ -368,7 +379,7 @@ private:
         EventOutputInterface<rmcs_msgs::BoardClock::time_point> camera_signal_output_;
         bool camera_signal_enabled_ = false;
 
-        filter::LowPassFilter<> imu_gy_velocity_filter_{10.0f, 1000.0f};
+        filter::LowPassFilter<> imu_gx_velocity_filter_{10.0f, 1000.0f};
         filter::LowPassFilter<> imu_gz_velocity_filter_{30.0f, 1000.0f};
 
         int16_t imu_bias_x = 0, imu_bias_y = 0, imu_bias_z = 0;

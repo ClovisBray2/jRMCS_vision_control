@@ -328,6 +328,9 @@ class TagDetect(Node):
                 marker.color.g = 1.0
                 marker.color.b = 0.1
                 marker.color.a = 0.8
+                # 生命周期：短暂丢帧时方块不会立刻消失（Foxglove 收到空数组会清空）
+                marker.lifetime.sec = 0
+                marker.lifetime.nanosec = 800_000_000
                 marker_array.markers.append(marker)
 
                 # 标签上方显示 id + 距离的文本标记（Foxglove 3D 里直接可见）
@@ -349,6 +352,8 @@ class TagDetect(Node):
                 text.color.b = 1.0
                 text.color.a = 1.0
                 text.text = f"id={int(ids[i][0])} {self.marker_size * 100:.1f}cm {dist:.2f}m"
+                text.lifetime.sec = 0
+                text.lifetime.nanosec = 800_000_000
                 marker_array.markers.append(text)
 
             ids_now = [int(i) for i in ids.flatten()]
@@ -367,7 +372,10 @@ class TagDetect(Node):
                 self.last_ids = None
 
         self.annotated_pub.publish(self.to_image_msg(out, stamp, "bgr8"))
-        self.markers_pub.publish(marker_array)
+        # 只在检测到标签时发布 MarkerArray；空数组会让 Foxglove 清空已有标记。
+        # 标签丢失时由 marker.lifetime（0.8s）自动到期消失。
+        if marker_array.markers:
+            self.markers_pub.publish(marker_array)
         self.publish_compressed(out, stamp)
 
     def publish_compressed(self, mat, stamp):

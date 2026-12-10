@@ -1,0 +1,188 @@
+# =============================================================================
+# 单轴测试 A：只让 pitch 出力矩
+#   ros2 launch rmcs_bringup rmcs.launch.py robot:=dual-infantry-pitch-only
+#
+# 和 dual-infantry-pitch-yaw-test.yaml 的区别只有一处：
+#   【删掉了】SmcDualYawController（yaw 力矩控制器）
+#   【保留】 DualYawSolver，因为它负责发布 /gimbal/yaw/angle，
+#            而 gimbal_controller 把 /gimbal/yaw/angle 当作必需输入，
+#            删掉它会直接报 "Cannot find Normal output /gimbal/yaw/angle"
+#
+# 这样做的效果：
+#   /gimbal/top_yaw/control_torque    没有任何人发布 -> 电机收到 NaN -> 输出 0 力矩
+#   /gimbal/bottom_yaw/control_torque 没有任何人发布 -> 电机收到 NaN -> 输出 0 力矩
+#   （dji_motor.hpp 第 238-241 行：isnan 时直接返回 0 电流包，所以 yaw 不会乱转）
+#
+# 因此 yaw 两个电机变成"不通电的自由状态"，不会主动去追任何误差。
+# 这正是我们要的：把 yaw 这个"干扰源"彻底摘掉，只看 pitch 自己干不干净。
+#
+# 键盘（另开终端，在 /workspaces/RMCS 下）：
+#   python3 tools/debug_remote_keyboard.py
+#   W/S = pitch 上/下，A/D 无效（yaw 已被摘掉），0 = 全部停止
+#
+# 观察重点：
+#   1. 按 W 或 S，pitch 是否平滑地走、松开后是否迅速停住
+#   2. 停住后 pitch 是否还自己抖
+#   3. 整个过程 yaw 是否完全不动（如果动了，是被 pitch 的反作用力带的，不是被控制驱动的）
+# =============================================================================
+
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::DualInfantry -> dual_infantry_hardware
+
+      - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
+      # 保留：它负责发布 /gimbal/yaw/angle（gimbal_controller 的必需输入）
+      - rmcs_core::controller::gimbal::DualYawSolver -> dual_yaw_solver
+      # 注释掉：它才是真正给 yaw 电机下发力矩的组件
+      # - rmcs_core::controller::gimbal::SmcDualYawController -> dual_yaw_controller
+
+      - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_err_pid_controller
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
+      # 测试专用摩擦前馈：按速度指令方向补一个恒定力矩（比赛配置不加载）
+      - rmcs_core::controller::pid::FrictionFeedforward -> pitch_friction_feedforward
+
+      # 只提供 /chassis/control_mode 和 /chassis/is_spinning_forward
+      - rmcs_core::controller::chassis::KeyboardChassisTeleop -> chassis_controller
+
+      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+
+
+value_broadcaster:
+  ros__parameters:
+    publish_divider: 10
+    forward_list:
+      # 只广播 pitch 相关信号。
+      # yaw 组件已经被摘掉，若还写 yaw 信号，ValueBroadcaster 会刷
+      # "Unable to find corresponding output" 的 ERROR，容易误判成故障。
+      - /gimbal/pitch/raw_angle
+      - /gimbal/pitch/angle
+      - /gimbal/pitch/velocity_filtered
+      # 仅调试观测：velocity_imu 是执行器内部信号，PID 本来就能读到；
+      # 这里加进广播只是为了能在 ROS 侧比对它的符号/尺度是否合理。
+      - /gimbal/pitch/velocity_imu
+      # 仅调试观测：核对 pitch 转动时上板 IMU 到底有没有跟着动、哪个轴在响应
+      - /debug/top_board/imu_gyro_x
+      - /debug/top_board/imu_gyro_y
+      - /debug/top_board/imu_gyro_z
+      - /debug/top_board/imu_roll
+      - /debug/top_board/imu_pitch
+      - /debug/top_board/imu_yaw
+      - /gimbal/pitch/control_angle_error
+      - /gimbal/pitch/control_velocity
+      - /gimbal/pitch/control_torque
+      - /gimbal/pitch/torque
+      # 前馈力矩（仅测试）
+      - /gimbal/pitch/friction_feedforward
+      # yaw 仍然在广播：用来确认"pitch 测试全过程中 yaw 确实没动"
+      - /gimbal/yaw/angle
+      - /gimbal/top_yaw/angle
+      - /gimbal/bottom_yaw/angle
+
+
+dual_infantry_hardware:
+  ros__parameters:
+    board_serial_top_board: "D4-2EEA-E236-F8E4-62C8-9974-F3A5"
+    board_serial_bottom_board: "D4-7C74-3B6F-7B82-B341-E573-0470"
+
+    debug_remote_enable: true
+
+    bottom_yaw_motor_zero_point: 6705
+    top_yaw_motor_zero_point: 7850
+
+    pitch_motor_zero_point: 29524
+
+    imu_bias_x: 3
+    imu_bias_y: 8
+    imu_bias_z: 2
+
+    camera_sync_gpio_channel: -1
+
+
+gimbal_controller:
+  ros__parameters:
+    shift_control_clamp: 0.0045
+
+    # 开机先等 TF/IMU 稳定，否则首帧目标会被锁存成世界系 +X
+    startup_delay_sec: 1.5
+    startup_hold_current: true
+
+    upper_limit: -0.28
+    lower_limit: 0.35
+
+    joystick_left_bias_y: 0.0
+    joystick_left_bias_x: 0.0
+
+    depond_motors:
+      - /gimbal/pitch
+      - /gimbal/top_yaw
+      - /gimbal/bottom_yaw
+
+    # yaw 链路已被摘掉，这里只是为了满足 enable_yaw_limit 的参数读取，
+    # /gimbal/yaw/angle 没人发布时 clamp_yaw_limit 会自动跳过，不影响 pitch。
+    yaw_upper_limit: 1000000.0
+    yaw_lower_limit: -1000000.0
+
+
+pitch_angle_err_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/pitch/control_angle_error
+    control: /gimbal/pitch/control_velocity
+    kp: 6.0
+    ki: 0.0
+    kd: 1.5
+    integral_min: -5.0
+    integral_max: 5.0
+    output_min: -1.5
+    output_max: 1.5
+    integral_split_min: -0.5
+    integral_split_max: 0.5
+
+
+pitch_velocity_pid_controller:
+  ros__parameters:
+    # 与比赛配置保持一致。硬件层已修复：pitch 速度现在取自 IMU 的 x 轴
+    # （原来错用了 y 轴且反号，导致速度环正反馈、kd=0 也自激）。
+    measurement: /gimbal/pitch/velocity_imu
+    setpoint: /gimbal/pitch/control_velocity
+    control: /gimbal/pitch/control_torque
+    # 摩擦前馈：按速度指令方向补 ±0.25 N·m（死区 0.02 rad/s）。
+    # 求解器 IMU 安装旋转已修复（R_z(90°)·R_x(π)），目标不再随运动漂移，前馈可安全启用。
+    feedforward: /gimbal/pitch/friction_feedforward
+    # 实验记录：kp 1.2 -> 4.0 实测出现明显上下抖动（已断电终止），
+    # 原因是 10 Hz 滤波后的 IMU 反馈在高增益下相位裕度不足。已回滚 1.2。
+    kp: 1.2
+    # 实验记录：ki 0 -> 0.1 实测出现 14 次方向翻转、力矩 ±0.8 反复饱和（不稳定），
+    # 已回滚 0。积分限幅 ±2 下 ki=0.1 相当于 ±0.2 N·m 的快速开关偏置，
+    # 在静摩擦脱困点会引起极限环。
+    ki: 0.0
+    # 恢复比赛配置的 kd=15（原先验证"振荡是不是 kd 放大噪声"的假设已被否定，
+    # 真正原因是 IMU 取错轴；硬件修复后按比赛参数复测）。
+    kd: 15.0
+    integral_min: -2.0
+    integral_max: 2.0
+    # 调试期力矩安全钳位：0.8 高于静摩擦门槛（约 0.42），能可靠推动关节
+    output_min: -0.8
+    output_max: 0.8
+    integral_split_min: -2.0
+    integral_split_max: 2.0
+
+
+# 摩擦前馈（测试专用）：指令速度超过死区时，按方向输出恒定力矩，
+# 帮助关节在低速时跨过静摩擦，避免"停顿-蓄力-冲过头"。
+pitch_friction_feedforward:
+  ros__parameters:
+    input: /gimbal/pitch/control_velocity
+    output: /gimbal/pitch/friction_feedforward
+    deadband: 0.02
+    torque: 0.25
+    smoothing: 0.1
+
+
+# 只为满足部分组件的必需输入，速度限幅 0 保证底盘不动
+chassis_controller:
+  ros__parameters:
+    translational_velocity_max: 0.0
+    angular_velocity_max: 0.0
+    command_timeout: 0.5

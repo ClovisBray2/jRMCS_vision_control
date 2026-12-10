@@ -129,6 +129,8 @@ private:
     void update_yaw_axis() {
         auto yaw_axis =
             fast_tf::cast<PitchLink>(YawLink::DirectionVector{Eigen::Vector3d::UnitZ()}, *tf_);
+        // 滤波增益：实测 0.3 反而更差（慢转 17° 就带出 21° 的 pitch 漂移），
+        // 0.1 才是稳定的（慢转 20° 时 pitch 偏离 0.00°）。故保留 0.1。
         *yaw_axis_filtered_ += 0.1 * (*fast_tf::cast<OdomImu>(yaw_axis, *tf_));
         yaw_axis_filtered_->normalize();
     }

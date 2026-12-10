@@ -10,6 +10,7 @@
 
 #include <eigen3/Eigen/Geometry>
 #include <fast_tf/fast_tf.hpp>
+#include <geometry_msgs/msg/vector3_stamped.hpp>
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
 #include <rclcpp/node_options.hpp>
@@ -45,6 +46,7 @@ namespace rmcs {
 ///   max_distance     有效距离上限（米），默认 8.0
 ///   smoothing        方向 EMA 平滑系数 0~1，1 表示不平滑，默认 0.35
 ///   deadband_deg     死区（度），与上次发布方向夹角小于该死区时保持不动，默认 0.3
+///   max_direction_rate_deg  方向变化限速（度/秒），0 表示不限速，默认 0
 ///   release_timeout  多秒收不到标签就放开云台，默认 0.3
 ///   publish_marker   是否发布 /tag_aim/marker，默认 true
 ///   marker_topic     可视化 MarkerArray 话题，默认 /tag_aim/marker
@@ -65,6 +67,9 @@ public:
         smoothing_ = std::clamp(get_parameter_or<double>("smoothing", 0.35), 0.01, 1.0);
         deadband_rad_ = std::max(get_parameter_or<double>("deadband_deg", 0.3), 0.0)
                       * std::numbers::pi / 180.0;
+        max_direction_rate_ =
+            std::max(get_parameter_or<double>("max_direction_rate_deg", 0.0), 0.0)
+            * std::numbers::pi / 180.0;
         release_timeout_ = std::chrono::duration<double>{
             std::max(get_parameter_or<double>("release_timeout", 0.3), 0.0)
         };
@@ -81,6 +86,10 @@ public:
             marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
                 marker_topic_, rclcpp::QoS{ 1 });
         }
+
+        // 调试：把最终控制方向原样发到 ROS，便于确认垂直分量是否随标签上下变化。
+        direction_debug_pub_ = create_publisher<geometry_msgs::msg::Vector3Stamped>(
+            "/tag_aim/control_direction_debug", rclcpp::QoS{ 1 });
 
         marker_subscription_ = create_subscription<visualization_msgs::msg::MarkerArray>(
             markers_topic_, rclcpp::QoS{ 1 },
@@ -101,6 +110,12 @@ public:
         }
 
         const auto now = std::chrono::steady_clock::now();
+        double update_dt = std::chrono::duration<double>(now - last_update_time_).count();
+        last_update_time_ = now;
+        if (!(update_dt > 0.0))
+            update_dt = 0.001;
+        update_dt = std::clamp(update_dt, 1e-4, 0.05);
+
         if (!target || now - target->timestamp > release_timeout_) {
             *should_control_ = false;
             has_last_direction_ = false;
@@ -146,16 +161,42 @@ public:
         has_last_direction_ = true;
 
         // 死区：与上次发布方向的夹角很小时保持上次方向，避免云台在图像中心附近来回蹭。
+        Eigen::Vector3d limited_direction = direction;
         const auto published_angle =
             std::acos(std::clamp(last_published_.dot(direction), -1.0, 1.0));
-        if (has_published_ && published_angle < deadband_rad_) {
-            *control_direction_ = last_published_;
-        } else {
-            last_published_ = direction;
-            has_published_ = true;
-            *control_direction_ = direction;
+        if (has_published_ && published_angle < deadband_rad_)
+            limited_direction = last_published_;
+
+        // 方向跳变限幅：ArUco 单标记近距离会出现位姿翻转/抖动，单帧方向可能跳十几度。
+        // 超过 max_direction_rate_ 的变化按斜坡走，避免云台被一次错误位姿甩出去。
+        if (has_published_ && max_direction_rate_ > 0.0) {
+            const auto target_angle =
+                std::acos(std::clamp(last_published_.dot(limited_direction), -1.0, 1.0));
+            const double max_step = max_direction_rate_ * update_dt;
+            if (target_angle > max_step && target_angle > 1e-9) {
+                const double t = max_step / target_angle;
+                limited_direction =
+                    (last_published_ * (1.0 - t) + limited_direction * t).normalized();
+            }
         }
+
+        last_published_ = limited_direction;
+        has_published_ = true;
+        *control_direction_ = limited_direction;
         *should_control_ = true;
+
+        // 调试方向（约 50Hz）：z 分量应随标签上下移动而变化。
+        if (const auto now_debug = std::chrono::steady_clock::now();
+            now_debug - last_direction_debug_time_ >= std::chrono::milliseconds{ 20 }) {
+            last_direction_debug_time_ = now_debug;
+            geometry_msgs::msg::Vector3Stamped msg;
+            msg.header.stamp = get_clock()->now();
+            msg.header.frame_id = "odom_imu";
+            msg.vector.x = (*control_direction_).x();
+            msg.vector.y = (*control_direction_).y();
+            msg.vector.z = (*control_direction_).z();
+            direction_debug_pub_->publish(msg);
+        }
 
         if (marker_pub_ && now - last_marker_time_ >= std::chrono::milliseconds{ 100 }) {
             last_marker_time_ = now;
@@ -198,8 +239,13 @@ private:
             }
         }
 
+        // 只有本帧找到有效标签才更新目标。
+        // 单帧漏检（或只误检到 id=17/22 等非目标标签）时保留上一帧的有效目标，
+        // 由 release_timeout 统一决定何时放手；否则 should_control 会在一次漏检时
+        // 立刻变 false，云台就在"放手/接管"之间反复跳，表现为跟随一顿一顿。
         std::lock_guard lock{ mutex_ };
-        target_ = best;
+        if (best)
+            target_ = best;
     }
 
     void publish_marker(const Eigen::Vector3d& position, double distance) {
@@ -254,6 +300,8 @@ private:
     double max_distance_ = 8.0;
     double smoothing_ = 0.35;
     double deadband_rad_ = 0.3 * std::numbers::pi / 180.0;
+    double max_direction_rate_ = 0.0;
+    std::chrono::steady_clock::time_point last_update_time_{};
     std::chrono::duration<double> release_timeout_ { 0.3 };
     bool publish_marker_ = true;
     std::string marker_topic_ = "/tag_aim/marker";
@@ -265,6 +313,8 @@ private:
     rmcs_executor::Component::OutputInterface<Eigen::Vector3d> control_direction_;
 
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::Vector3Stamped>::SharedPtr direction_debug_pub_;
+    std::chrono::steady_clock::time_point last_direction_debug_time_{};
     rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr marker_subscription_;
 
     std::mutex mutex_;
