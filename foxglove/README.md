@@ -148,7 +148,7 @@ Foxglove 的 Image 面板如果直接订阅 `sensor_msgs/Image` 原图，每帧�
 | 视觉标签识别画面 | `/tag_detect/annotated/compressed` | `tag-aim 0.12`（或 `tag-detect 0.12`） |
 | 相机原图 | `/camera/image_raw/compressed` | `foxglove-image /camera/image_raw` |
 | 装甲板自瞄画面 | `/autoaim/annotated_image/compressed` | `foxglove-image /autoaim/annotated_image` |
-| 复写纸印记统计画面 | `/tag_impact/annotated/compressed` | `tag-impact-live 0.12` |
+| 复写纸点迹统计画面 | `/tag_impact/annotated/compressed` | `tag-var-live`（或 tag-test 配置自动启动） |
 
 - `tag_detect.py` / `tag_impact_stats.py` 会自动发布自己的 `/tag_detect/annotated/compressed`
   与 `/tag_impact/annotated/compressed`（默认 10fps、JPEG 75）。

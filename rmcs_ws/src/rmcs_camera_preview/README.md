@@ -9,7 +9,7 @@
 | `rmcs::CameraPreviewComponent` | `rmcs_executor` 插件（`src/camera_preview.cpp`） | 把 `AutoAimCapturerComponent` 采到的相机帧转成 `sensor_msgs/Image`（默认 `/camera/image_raw`），供 Foxglove / `tag_detect.py` 订阅 |
 | `rmcs::TagAimComponent` | `rmcs_executor` 插件（`src/tag_aim.cpp`） | 订阅 `tag_detect.py` 的 `/tag_detect/markers`，把标签方向换算到 `odom_imu`，发布 `/tag_aim/{should_control,control_direction}`，让 `SimpleGimbalController` 把枪口对准标签（**不参与火控/发弹**） |
 | `scripts/tag_detect.py` | Python 节点 | ArUco 检测 + 位姿解算，发布 `/tag_detect/annotated`、`/tag_detect/markers`、`camera_link -> camera` TF |
-| `scripts/tag_impact_stats.py` | Python 工具 | 从标签照片/相机画面里找出复写纸印记，统计命中点均值、方差、协方差、1σ 椭圆 |
+| `scripts/tag_impact_stats.py` | Python 工具 | 从纸面照片/相机画面里找出复写纸点迹（不识别 ArUco），统计点迹均值、方差、协方差、1σ 椭圆 |
 
 ```
 相机 ──> auto_aim_capturer ──> /gimbal/auto_aim/camera_frame（进程内事件）
@@ -77,7 +77,7 @@ tag-aim 0.12
 |---|---|---|
 | 5000 | 装甲板自瞄识别画面 | `rmcs_auto_aim_v2` 的 `visualization`（`auto_aim_component` 自带） |
 | 5001 | 视觉标签识别画面（绿框 + id + 距离） | `tag_detect.py` 的 `/tag_detect/annotated`，经 `tag-stream 5001` 推送 |
-| 5002 | 复写纸印记统计画面（编号、均值十字、1σ 椭圆） | `tag_impact_stats.py` 的 `/tag_impact/annotated`，经 `tag-stream 5002 /tag_impact/annotated` 推送 |
+| 5002 | 复写纸点迹统计画面（编号、均值十字、1σ 椭圆） | `tag_impact_stats.py` 的 `/tag_impact/annotated`，经 `tag-stream 5002 /tag_impact/annotated` 推送 |
 
 宿主机 ffplay 看**标签识别**（容器里先跑 `tag-stream 5001`）：
 
@@ -110,7 +110,7 @@ ffplay -x 1280 -y 720 -fflags nobuffer -flags low_delay -framedrop \
 | **视觉标签识别画面**（绿框/id/距离，最常用） | `/tag_detect/annotated/compressed` | `tag-aim 0.12`（或 `tag-detect 0.12`）在跑 |
 | 相机原图（无标注） | `/camera/image_raw/compressed` | 另开终端 `foxglove-image /camera/image_raw` |
 | 装甲板自瞄画面（如果也想看） | `/autoaim/annotated_image/compressed` | 另开终端 `foxglove-image /autoaim/annotated_image` |
-| 复写纸印记统计画面 | `/tag_impact/annotated/compressed` | `tag-impact-live 0.12` 在跑 |
+| 复写纸点迹统计画面 | `/tag_impact/annotated/compressed` | `tag-var-live`（或 tag-test 配置自动启动）在跑 |
 
 - `tag_detect.py` 会自动发布 `/tag_detect/annotated/compressed`（默认 15fps、JPEG 75，可用 `tag-detect 0.12 25 30` 调高）；
   `tag_impact_stats.py` 会自动发布 `/tag_impact/annotated/compressed`。
@@ -221,60 +221,104 @@ gimbal_controller:
 1. 把标签（A4 打印，12 cm 黑边）固定在靶位上，相机能看到它。
 2. 确认云台已稳定瞄准标签（见 §1）。
 3. 标签上盖一张复写纸（碳面朝标签），按实际射速射击若干发；子弹/弹丸的冲击把碳粉拓印到标签上，
-   形成深色印记。
-4. 拍下标签（手机/相机都行，尽量正对、拍全标签），或者直接用车上的相机画面。
-5. 运行：
+   形成深色点迹。
+4. 拍下纸面（手机/相机都行，尽量正对；整张纸完整入镜，或干脆整幅就是一张纸），或者直接用车上的相机画面。
+5. 运行（**只认纸面点迹、不识别视觉标签/ArUco**）：
 
 ```bash
-tag-impact 标签照片.jpg --marker-size 0.12 --json impact.json --csv impact.csv
-# 车上实时：tag-impact --topic /camera/image_raw --marker-size 0.12
+tag-var 照片.jpg --json impact.json --csv impact.csv
+# 车上实时：tag-var-live（订阅 /camera/image_raw）
 ```
 
 怎么看数据（三种方式，任选）：
 
 1. **实时看（推荐先这样确认）**：另开一个终端
    ```bash
-   tag-impact-live 0.12            # 每 30 帧打印一行：hits / mean / std / var / 1σ 椭圆
-   tag-impact-live 0.12 --once     # 取到一帧带标签的画面后打印完整报告并退出
-   tag-impact-live 0.12 --once --output /tmp/shot.jpg --json /tmp/shot.json --csv /tmp/shot.csv
+   tag-var-live                    # 每 30 帧打印一行：hits / mean / std / var / 1σ 椭圆
+   tag-var-live --once             # 取到一帧有点迹的画面后打印完整报告并退出
+   tag-var-live --once --output /tmp/shot.jpg --json /tmp/shot.json --csv /tmp/shot.csv
    ```
    完整报告包含：命中数、`mu_x/mu_y`、`s_x/s_y`、`var_x/var_y`、`cov_xy`、相关系数、
    径向 RMS、1σ 椭圆长短半轴与倾角、逐发坐标。
 2. **ROS 话题看**：统计工具运行时发布
-   - `/tag_impact/annotated`（`sensor_msgs/Image`）：标签俯视图，绿圈=印记、红叉=均值、蓝椭圆=1σ；
+   - `/tag_impact/annotated`（`sensor_msgs/Image`）：纸面俯视图，绿圈=点迹、红叉=均值、蓝椭圆=1σ；
    - `/tag_impact/stats`（`std_msgs/String`，JSON）：`mean_mm`/`std_mm`/`var_mm2`/`cov_mm2`/`corr`/`rms_radius_mm`/`ellipse`/`hits`。
    ```bash
    ros2 topic echo /tag_impact/stats
    ```
-   Foxglove 里用 Image 面板看 `/tag_impact/annotated`，或用 Raw Messages 看 `/tag_impact/stats`。
-3. **拍照离线看（最完整、可复现）**：拍好标签照片后
+   Foxglove 里用 Image 面板看 `/tag_impact/annotated/compressed`，或用 Raw Messages 看 `/tag_impact/stats`。
+3. **拍照离线看（最完整、可复现）**：拍好纸面照片后
    ```bash
-   tag-impact 标签照片.jpg --marker-size 0.12 --json impact.json --csv impact.csv
+   tag-var 照片.jpg --json impact.json --csv impact.csv
    ```
 
 输出两张标注图和一份统计：
 
-- `<照片>_impact.jpg`：标签坐标系俯视图，绿圈=每个印记，红色十字=均值，蓝椭圆=1σ 椭圆；
-- `<照片>_impact_orig.jpg`：原图视角标出印记；
+- `<照片>_impact.jpg`：纸面坐标系俯视图，绿圈=每个点迹，红色十字=均值，蓝椭圆=1σ 椭圆；
+- `<照片>_impact_orig.jpg`：原图视角标出点迹；
 - 终端/JSON：`count`、`mean_mm`、`std_mm`、`var_mm2`、`cov_mm2`、`corr`、`rms_radius_mm`、
   `ellipse`（1σ 椭圆长短半轴与倾角）、逐发坐标。
 
-坐标约定：**标签坐标系**，原点=标签中心，x 向右、y 向上（从相机/射手一侧看），单位 mm。
-因此 `mean_mm` 就是瞄准系统相对标签中心的固定偏置，`std_mm`/`var_mm2` 是散布。
+坐标约定：**纸面坐标系**，原点=纸面中心，x 向右、y 向上（从相机/射手一侧看），单位 mm。
+因此 `mean_mm` 就是瞄准系统相对纸面中心（标签居中打印时即标签中心）的固定偏置，
+`std_mm`/`var_mm2` 是散布。
 
 > 方差用的是无偏估计（除以 n-1）。`mean_mm` 与 `cov_mm2` 可直接用于评估「瞄准中心偏多少 + 散布多大」，
 > 例如均值 = (+3.2, -1.8) mm 说明系统性地偏右下，标准差 8 mm 说明完全可以选择更密的靶形/提高射击距离。
+
+### 2.1.1 tag-test 配置下自动输出均值/方差
+
+用标签测试配置启动时（`tag-test`、`dual-sentry-tag-test`、`dual-infantry-tag-test`），
+`rmcs_bringup/launch/rmcs.launch.py` 会**自动附带启动** `tag_impact_stats.py`
+（等价于 `tag-var-live`：只认纸面点迹、不识别标签），终端直接滚动打印实时统计：
+
+```
+hits=3 mean=(+3.5,+9.9)mm std=(19.3,18.0)mm var=(371,325)mm^2 ellipse=(23.1,12.8)mm@+139deg
+```
+
+同时发布 `/tag_impact/annotated`、`/tag_impact/annotated/compressed`、`/tag_impact/stats`
+（Foxglove 里 Image 面板选压缩话题、Raw Messages 面板选 stats 即可）。
+
+> 注意：**检测到点迹时**压缩话题发的是纸面俯视图（点迹/均值/椭圆）；**没有可用统计时**
+> 保持输出**原相机画面**（降采样、正常比例），终端每 2 秒提示一次（`no paper found`、
+> `no dots detected`），这样 Image 面板不会一直显示“正在等待图像消息”，方便先把纸面对准相机。
+> 全程不识别视觉标签（ArUco），画面中不会出现标签框。
+
+可用环境变量调整：
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `TAG_IMPACT_MARKER` | `0.12` | 标签黑边实测边长（米；点迹模式只影响报告头部显示） |
+| `TAG_IMPACT_TOPIC` | `/camera/image_raw` | 统计用图像话题 |
+| `TAG_IMPACT_PRINT_EVERY` | `30` | 每 N 帧打印一行 |
+| `TAG_TEST_DISABLE_IMPACT` | 未设 | 设为 `1` 可关闭自动统计节点 |
+
+### 2.1.2 纸面定位方式（点迹模式）
+
+`tag-var` / `tag-var-live` 都强制走点迹模式：程序用**纸面四角**建立物理坐标系
+（默认 A4 210×297mm，原点=纸面中心；标签居中打印时即标签中心），再检测深色点迹并统计均值/方差。
+
+- **整张纸占满画面**（纸边不可见、比例≈A4）：文件模式自动把整幅画面当作整张纸处理（终端打印 `[整幅]`）；
+  实时模式则要求纸边可见（找不到纸面时显示原相机画面），避免把随便一帧画面误当成纸；
+- 整张纸入镜但自动找角失败时，用 `--paper-corners "x1 y1 x2 y2 x3 y3 x4 y4"` 手动给四角；
+- 要求背景与纸面有对比（深色桌面最稳）；
+- 纸面横/竖放由 `--paper-orientation auto`（默认）按照片自动判断，不会把画面拉成细长；
+  纸不是 A4 时用 `--paper-width-mm/--paper-height-mm` 改成实际尺寸；
+- 没检测到点迹时，Image 面板保持输出原相机画面（正常比例、降采样），方便对准/补拍。
 
 ### 2.2 参数要点
 
 | 参数 | 说明 |
 |---|---|
-| `--marker-size 0.12` | 标签黑边实测边长（米），**填错会整体缩放印记坐标** |
-| `--reference 干净.jpg` | 参考模式：与射击前的干净标签照片做差找印记，适合光照不均/印记浅；用单应把两张图都拉平后做差，拍摄位姿可以不同 |
-| `--dark-threshold 100` | 默认模式的亮度阈值，印记比纸白暗 |
-| `--search-margin-mm 30` | 在标签四边外扩多少毫米内找印记 |
-| `--min-area-mm2/--max-area-mm2` | 印记面积过滤（默认 4~400 mm²） |
-| `--no-fallback` | 关闭「ArUco 解码失败时按标签外框定位」的回退 |
+| `--paper-width-mm/--paper-height-mm` | 纸面实际尺寸（默认 A4 210×297；横放写 297×210） |
+| `--paper-orientation auto/portrait/landscape` | 纸面横/竖放判断（默认 auto） |
+| `--paper-corners "x1 y1 x2 y2 x3 y3 x4 y4"` | 自动找角失败时手动给纸面四角 |
+| `--reference 干净纸面.jpg` | 参考模式：与射击前的干净纸面做差找印记，适合光照不均/印记浅 |
+| `--dark-threshold 100` | 点迹比纸面暗多少算一个点 |
+| `--min-area-mm2/--max-area-mm2` | 点迹面积过滤（默认 4~400 mm²） |
+| `--print-every/--max-frames` | 实时模式打印频率 / 处理多少帧后退出 |
+| `--json/--csv/--output/--output-orig` | 结构化输出与标注图路径 |
+| `--marker-size 0.12` | 标签黑边实测边长（米），点迹模式只影响报告头部显示 |
 
 ### 2.3 已知限制
 
@@ -282,11 +326,8 @@ tag-impact 标签照片.jpg --marker-size 0.12 --json impact.json --csv impact.c
   复写纸把黑格打穿、出现明显亮/暗差异时，用 `--reference` 参考模式可以检出。
   实际测散布时建议统计「可检出子集」并说明命中数；想统计全部命中，可以把碳纸/靶纸的白色区域
   设计成覆盖瞄准点（例如贴在标签中心的白色方片），或在标签旁边另贴一张纯白纸做落点记录。
-- 标签图案被大量印记打穿/糊黑时 `cv2.aruco.detectMarkers` 可能解不出 id，
-  工具会自动回退到「标签外框 + 理想图案打分」定位（图案一致度 < 60% 才放弃），并打印 `[回退]` 提示。
-- 印记坐标依赖标签印刷精度与 `marker_size`；A4 打印时请确认「实际出纸尺寸 = 12 cm」而不是「适合页面」。
-
----
+- 点迹坐标依赖纸面尺寸设定与打印精度；A4 打印时请确认「实际出纸尺寸 = 12 cm」而不是「适合页面」。
+- 光照不均/纸面反光时阈值法可能漏检或误检，优先用 `--reference` 干净纸面做差。
 
 ## 3. 文件清单
 
@@ -295,13 +336,13 @@ rmcs_camera_preview/
 ├── src/camera_preview.cpp        # 相机帧 -> sensor_msgs/Image
 ├── src/tag_aim.cpp               # TagAimComponent：标签方向 -> 云台接口
 ├── scripts/tag_detect.py         # ArUco 识别（原有 + 压缩图输出 + 新旧 OpenCV 兼容）
-├── scripts/tag_impact_stats.py   # 复写纸印记均值/方差统计
+├── scripts/tag_impact_stats.py   # 复写纸点迹均值/方差统计（tag-var / tag-var-live）
 ├── scripts/image_compress.py     # 通用 JPEG 转码（给 Foxglove 低带宽看画面）
 ├── plugins.xml                   # 注册 CameraPreviewComponent / TagAimComponent
 └── CMakeLists.txt / package.xml  # 依赖 rmcs_description、fast_tf、visualization_msgs
 ```
 
 配套脚本（仓库根目录 `.script/`）：`tag-detect`（识别）、`tag-aim`（识别 + 启动提示）、
-`tag-impact`（统计）、`tag-impact-live`（车上实时统计）、`tag-stream`（RTP 推流）、
+`tag-var`（点迹统计）、`tag-var-live`（车上实时点迹统计）、`tag-stream`（RTP 推流）、
 `foxglove-image`（任意图像话题转 JPEG 压缩图）、`foxglove`（Foxglove bridge）、
 `tag-debug`（相机调试 tmux）、`camera-free`（释放相机）。

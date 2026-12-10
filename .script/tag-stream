@@ -10,7 +10,7 @@
 # 用法示例：
 #   tag-stream                          # 5000 + /tag_detect/annotated（tag-test 配置下 5000 空闲）
 #   tag-stream 5001                     # dual-sentry 下看标签识别画面（推荐）
-#   tag-stream 5002 /tag_impact/annotated   # 看复写纸印记统计（均值十字/1σ 椭圆）
+#   tag-stream 5002 /tag_impact/annotated   # 看复写纸点迹统计（均值十字/1σ 椭圆，tag-var-live 在跑时）
 #
 # 宿主机观看（SDP 里的端口要和这里一致，见 foxglove/*.sdp）：
 #   ffplay -x 1280 -y 720 -fflags nobuffer -flags low_delay -framedrop \

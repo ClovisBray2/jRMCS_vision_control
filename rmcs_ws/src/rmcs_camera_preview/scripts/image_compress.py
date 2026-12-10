@@ -15,7 +15,7 @@ Foxglove Image 面板支持压缩图（`jpeg/jpg/png/webp/avif`），
     foxglove-image /camera/image_raw            # 相机原图（无标注）
     foxglove-image /tag_detect/annotated        # 标签识别画面（tag_detect.py 自带压缩，一般不需要再跑）
     foxglove-image /autoaim/annotated_image     # 装甲板自瞄画面
-    foxglove-image /tag_impact/annotated        # 复写纸统计画面（自带压缩，一般不需要再跑）
+    foxglove-image /tag_impact/annotated        # 复写纸点迹统计画面（自带压缩，一般不需要再跑）
 
 或直接：
     python3 image_compress.py --ros-args \\

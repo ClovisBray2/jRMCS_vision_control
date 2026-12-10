@@ -209,17 +209,24 @@ docs-mig/
 | `rmcs_ws/src/rmcs_camera_preview/src/tag_aim.cpp` | **新增** | `rmcs::TagAimComponent`：订阅 `/tag_detect/markers`，用内部 `/tf` 把标签中心换算到 `odom_imu`，发布 `/tag_aim/{should_control,control_direction}`，并发布 `/tag_aim/marker`（Foxglove 3D） |
 | `rmcs_ws/src/rmcs_camera_preview/plugins.xml` | 改 | 注册 `TagAimComponent` |
 | `rmcs_ws/src/rmcs_camera_preview/CMakeLists.txt` / `package.xml` | 改 | 新增 `rmcs_description` / `fast_tf` / `visualization_msgs` 依赖，编译 `src/tag_aim.cpp` |
-| `rmcs_ws/src/rmcs_camera_preview/scripts/tag_impact_stats.py` | **新增** | 复写纸印记统计：ArUco 定位（含解码失败时的外框回退）→ 单应拉平 → 印记检测 → 均值/方差/协方差/1σ 椭圆；文件模式 + ROS 实时模式；另发 `/tag_impact/annotated/compressed` |
+| `rmcs_ws/src/rmcs_camera_preview/scripts/tag_impact_stats.py` | **新增** | 复写纸印记统计：ArUco 定位（含解码失败时的外框回退）→ 单应拉平 → 印记检测 → 均值/方差/协方差/1σ 椭圆；**新增 `--dots-only` 纸面点迹模式（画面里没有 ArUco 图案时用纸面四角建系）**；文件模式 + ROS 实时模式（实时模式无标签时自动尝试点迹模式）；另发 `/tag_impact/annotated/compressed` |
 | `rmcs_ws/src/rmcs_camera_preview/scripts/tag_detect.py` | 改 | 增加 JPEG 压缩图输出（`/tag_detect/annotated/compressed`，Foxglove 低带宽查看）；图像订阅改 BEST_EFFORT；新增新旧 OpenCV ArUco API 兼容层（宿主/容器版本都能跑） |
 | `rmcs_ws/src/rmcs_camera_preview/scripts/image_compress.py` | **新增** | 通用原始图像 -> JPEG 压缩图转码节点（`foxglove-image` 封装），给 Foxglove Image 面板低延迟查看 `/camera/image_raw`、`/autoaim/annotated_image` 等 |
+| `rmcs_ws/src/rmcs_bringup/launch/rmcs.launch.py` | 改 | `robot == tag-test` 时自动附带启动 `tag_impact_stats.py`（终端实时打印均值/方差；可用 `TAG_IMPACT_MARKER` 等环境变量控制，`TAG_TEST_DISABLE_IMPACT=1` 关闭） |
+| `rmcs_ws/src/rmcs_camera_preview/CMakeLists.txt` | 改 | 把 `scripts/` 安装到 share，使 launch 在部署机（同步 install）也能找到统计脚本 |
+| `rmcs_ws/src/rmcs_bringup/config/tag-test.yaml` | 改 | 补注释说明自动统计节点、环境变量、发布的话题 |
+| `rmcs_ws/src/rmcs_bringup/config/dual-infantry-tag-test.yaml` | **新增** | 双步兵车标签测试配置（`DualInfantry` 硬件 + camera_preview + TagAimComponent、无装甲板自瞄、采集 30fps） |
 | `rmcs_ws/src/rmcs_camera_preview/README.md` | **新增** | 相机装车后的标签瞄准、复写纸统计使用说明 |
 | `docs/zh-cn/新手入门-阅读与操作手册.md` | **新增** | 面向零基础队友的完整阅读/操作手册（概念、目录地图、阅读顺序、构建运行、脚本速查、排障） |
 | `docs/zh-cn/复写纸统计-终端输出均值方差.md` | **新增** | 复写纸印记统计工具的终端输出使用说明（文件/实时/ROS 话题三种方式、字段解释、排障） |
 | `rmcs_ws/src/rmcs_core/src/controller/gimbal/simple_gimbal_controller.cpp` | 改 | 新增可选输入 `/tag_aim/should_control`、`/tag_aim/control_direction`，标签瞄准优先于装甲板自瞄；新增参数 `tag_aim_requires_remote`（默认 false） |
 | `rmcs_ws/src/rmcs_bringup/config/dual-sentry.yaml` | 改 | 新增 `rmcs::TagAimComponent -> tag_aim` 与 `tag_aim:` 参数块；`camera_preview.preview_fps` 15→30（标签瞄准刷新率）；`gimbal_controller.tag_aim_requires_remote: false` |
 | `.script/tag-aim` | **新增** | 车上启动标签识别（提示 rmcs_executor 是否在跑） |
-| `.script/tag-impact` | **新增** | 复写纸印记统计入口（文件/ROS 实时） |
-| `.script/tag-impact-live` | **新增** | 车上实时统计入口（固定 `--topic /camera/image_raw`，支持 `--once`） |
+| `rmcs_ws/src/closed_loop_test/` | **新增** | 闭环时间检测（无识别）：camera-loop-test 相机时间戳闭环、full-loop-test 含 C 板/executor 的整体闭环，硬件缺失直接报错 |
+| `.script/camera-loop-test` | **新增** | 相机时间戳闭环检测入口 |
+| `.script/full-loop-test` | **新增** | 整体闭环时间检测入口（C 板序列号 + executor + 相机） |
+| `.script/tag-var` | **新增** | 复写纸点迹方差统计入口（文件模式，强制点迹、不识别标签） |
+| `.script/tag-var-live` | **新增** | 车上实时点迹方差统计入口（固定 `--topic /camera/image_raw`，支持 `--once`，不识别标签） |
 | `.script/tag-detect` / `.script/tag-aim` | 改 | 支持 `[marker_size] [compressed_fps] [max_rate]` 参数（压缩图帧率/识别帧率可调）；`-X faulthandler` 便于定位底层崩溃 |
 | `.script/foxglove-image` | **新增** | 通用 JPEG 转码入口 |
 | `rmcs_ws/src/rmcs_bringup/config/dual-sentry-tag-test.yaml` | **新增** | 标签测试专用配置：不加载 `AutoAimComponent`（省 CPU）、采集 30fps、`publish_divider: 10`，其余与 dual-sentry 一致（提高相机/标签画面帧率） |
