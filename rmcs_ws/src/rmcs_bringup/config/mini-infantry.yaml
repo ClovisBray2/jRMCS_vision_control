@@ -11,11 +11,11 @@ rmcs_executor:
       # - rmcs_core::referee::command::interaction::Ui -> referee_ui
       # - rmcs_core::referee::app::ui::MiniInfantry -> mini_infantry_ui
 
-      # - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
-      # - rmcs_core::controller::pid::ErrorPidController -> yaw_angle_pid_controller
-      # - rmcs_core::controller::pid::PidController -> yaw_velocity_pid_controller
-      # - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_pid_controller
-      # - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
+      - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
+      - rmcs_core::controller::pid::ErrorPidController -> yaw_angle_pid_controller
+      - rmcs_core::controller::pid::PidController -> yaw_velocity_pid_controller
+      - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_pid_controller
+      - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
 
       # - rmcs_core::controller::shooting::FrictionWheelController -> friction_wheel_controller
       # - rmcs_core::controller::shooting::HeatController -> heat_controller
@@ -28,42 +28,68 @@ rmcs_executor:
       # - rmcs_core::controller::chassis::JChassisPowerController -> chassis_power_controller
       # - rmcs_core::controller::chassis::JOmniWheelController -> omni_wheel_controller
 
-      # - rmcs::AutoAimComponent -> auto_aim_component
-      # - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+      # - rmcs::AutoAimComponent -> 
+      - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
+
+      - rmcs::CameraPreviewComponent -> camera_preview
+      - rmcs::TagAimComponent -> tag_aim  # 把识别到的 ArUco 标签位置换算成相机云台的目标方向
 
       # - rmcs_core::controller::diagnosis::Diagnosis -> diagnosis
-      # - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+
+tag_aim:
+  ros__parameters:
+    center_on_camera: true # true: 以相机为中心，false: 以枪口为中心
+
+tag_detect:
+  ros__parameters:
+    marker_size: 0.12 #单位：米
+    max_rate: 60.0 #标签识别处理频率上限
+    compressed_fps: 30.0 #foxglove标注画面的发布帧率
+
 
 value_broadcaster:
   ros__parameters:
+    publish_divider: 10
     forward_list:
       - /gimbal/pitch/raw_angle
-      - /gimbal/pitch/angle
       - /gimbal/yaw/raw_angle
-      - /gimbal/pitch/control_torque
+      - /remote/rotary_knob
+      # - /gimbal/pitch/angle
+      - /gimbal/pitch/control_torque # 速度环给出的力矩指令
       - /gimbal/yaw/control_angle_error
-      - /gimbal/pitch/control_angle_error
-      - /gimbal/pitch/velocity_imu
+      - /gimbal/pitch/control_angle_error # 观察松开摇杆后角度误差是否收敛
+      # - /gimbal/pitch/velocity_imu
       - /gimbal/yaw/velocity_imu
-      - /chassis/yaw/velocity_imu
+      # - /chassis/yaw/velocity_imu
       - /gimbal/yaw/control_torque
-      - /referee/shooter/initial_speed
-      - /referee/current_hp
+      # - /referee/shooter/initial_speed
+      # - /referee/current_hp
+      - /gimbal/pitch/control_velocity        # 角度环输出的期望角速度
+      - /gimbal/pitch/velocity_imu            # 速度环实际使用的 IMU 角速度
+      - /gimbal/pitch/velocity                # 电机编码器角速度，用来对照 IMU 曲线
+      - /gimbal/pitch/torque                  # 电机回传电流换算出的力矩    
 
 auto_aim_capturer:
   ros__parameters:
     # Hardware-synchronised capture requires the camera exposure signal wired to a C-board GPIO
     # channel. Until that is connected, run in software-sync mode.
     use_hardware_sync: false
+    imu_snapshot_topic: ""
+
+camera_preview:
+  ros__parameters:
+    preview_fps: 30.0
+    scale: 2
 
 mini_infantry_hardware:
   ros__parameters:
     # TODO(hardware-migration): replace with the real C-board serial numbers; the SDK throws if
     # no board matches the filter.
-    board_serial_top_board: "D4-64F9-ABFB-B780-6C7E-FF47-6E93"
-    board_serial_bottom_board: ""
-    yaw_motor_zero_point: 3606
-    pitch_motor_zero_point: 7556
+    board_serial_top_board: "D4-CDEA-E7A7-6B0C-CAFD-ED52-DF91"
+    board_serial_bottom_board: "D4-64F9-ABFB-B780-6C7E-FF47-6E93"
+    yaw_motor_zero_point: 221
+    pitch_motor_zero_point: 2815
 
     imu_bias_x: 1
     imu_bias_y: 3
@@ -71,8 +97,12 @@ mini_infantry_hardware:
 
 gimbal_controller:
   ros__parameters:
-    upper_limit: -0.10
-    lower_limit: 0.35
+    tag_aim_max_target_rate: 0.95 #视觉跟踪的目标方向每秒改变的上限，单位是 rad/s
+    tag_aim_filter_time_constant: 0.05 #视觉目标方向低通滤波的时间常数，单位:秒;值小，跟随灵敏；值大，目标变化更平顺
+    startup_hold_current: true # 首次使能时，以相机当前朝向为控制目标
+    tag_aim_requires_remote: true  # 用 DT7 右拨杆上档接管跟踪，中档回到手动控制
+    upper_limit: -0.52 #单位：弧度
+    lower_limit: 0.80
     # TODO(hardware-migration): v2 had no yaw limit; widen once the real mechanical limit is known.
     yaw_upper_limit: 1000000.0
     yaw_lower_limit: -1000000.0
@@ -83,6 +113,7 @@ gimbal_controller:
     depond_motors:
       - /gimbal/pitch
       - /gimbal/yaw
+    
 
 chassis_controller:
   ros__parameters:
@@ -103,41 +134,50 @@ yaw_angle_pid_controller:
   ros__parameters:
     measurement: /gimbal/yaw/control_angle_error
     control: /gimbal/yaw/control_velocity
-    kp: 16.0
-    ki: 0.01
-    kd: 0.0
+    kp: 8.5
+    ki: 0.0
+    kd: 200.0
     integral_min: -10.0
     integral_max: 10.0
+    output_min: -5.0 # rad/s
+    output_max: 5.0 # rad/s
 
 yaw_velocity_pid_controller:
   ros__parameters:
     measurement: /gimbal/yaw/velocity_imu
     setpoint: /gimbal/yaw/control_velocity
     control: /gimbal/yaw/control_torque
-    kp: 4.0
-    ki: 0.04
-    kd: 50.0
-    integral_min: -60.0
-    integral_max: 60.0
+    kp: 0.7
+    ki: 0.0 # 每个控制周期累加误差，1 kHz
+    kd: 0.0
+    integral_min: -105.0
+    integral_max: 105.0
+    output_min: -5.0 # 限制负向软件力矩指令
+    output_max: 5.0 # 限制正向软件力矩指令
 
 pitch_angle_pid_controller:
   ros__parameters:
     measurement: /gimbal/pitch/control_angle_error
     control: /gimbal/pitch/control_velocity
-    kp: 10.0
-    ki: 0.01
-    kd: 0.0
-    integral_min: -1.0
-    integral_max: 1.0
+    kp: 7.5
+    ki: 0.001
+    kd: 190.0
+    integral_min: -180.0
+    integral_max: 180.0 #积分累计上限
+    integral_split_min: -0.10
+    integral_split_max: 0.10 #允许积分累积的误差上界
 
 pitch_velocity_pid_controller:
   ros__parameters:
     measurement: /gimbal/pitch/velocity_imu
     setpoint: /gimbal/pitch/control_velocity
     control: /gimbal/pitch/control_torque
-    kp: 8.0
+    feedforward: 0.3 #正向低头力矩补偿 N·m
+    kp: 0.6
     ki: 0.0
-    kd: 80.0
+    kd: 0.0
+    output_min: -5.0 # 限制负向软件力矩指令
+    output_max: 5.0 # 限制正向软件力矩指令
 
 friction_wheel_controller:
   ros__parameters:

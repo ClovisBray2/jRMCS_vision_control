@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,6 +50,14 @@ public:
         // 视觉标签瞄准是否也要按住右键/右拨杆 UP（默认 false：看到标签就自动接管，
         // 便于装车后验证「识别 + 瞄准」；比赛/实弹调试时可设为 true）。
         tag_aim_requires_remote_ = get_parameter_or("tag_aim_requires_remote", false);
+        const double tag_time_constant =
+            get_parameter_or("tag_aim_filter_time_constant", tag_aim_filter_time_constant_);
+        if (std::isfinite(tag_time_constant) && tag_time_constant > 0.0)
+            tag_aim_filter_time_constant_ = tag_time_constant;
+        const double tag_target_rate =
+            get_parameter_or("tag_aim_max_target_rate", tag_aim_max_target_rate_);
+        if (std::isfinite(tag_target_rate) && tag_target_rate > 0.0)
+            tag_aim_max_target_rate_ = tag_target_rate;
 
         for (const auto& motor_ : depond_motors_) {
             auto motor_alive_input = std::make_unique<InputInterface<bool>>();
@@ -90,20 +100,23 @@ public:
     }
 
     TwoAxisGimbalSolver::AngleError calculate_angle_error() {
-        const double elapsed =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - startup_time_)
-                .count();
+        const auto now = std::chrono::steady_clock::now();
+        const double elapsed = std::chrono::duration<double>(now - startup_time_).count();
         if (elapsed < startup_delay_sec_)
-            return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetDisabled());
+            return disable_control();
 
         auto switch_right = *switch_right_;
         auto switch_left = *switch_left_;
 
         using namespace rmcs_msgs;
         if ((switch_left == Switch::UNKNOWN || switch_right == Switch::UNKNOWN)
-            || (switch_left == Switch::DOWN && switch_right == Switch::DOWN))
-            return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetDisabled());
-
+            || (switch_left == Switch::DOWN && switch_right == Switch::DOWN)){
+            RCLCPP_WARN_THROTTLE(                                                       // 进入拨杆停控分支时打印状态
+                get_logger(), *get_clock(), 1000,                                       // 限制为最多每秒打印一次
+                "Gimbal disabled: left=%d right=%d",                                   // 显示左右拨杆的原始枚举值
+                static_cast<int>(switch_left), static_cast<int>(switch_right));          // 把枚举转换为可读的整数
+            return disable_control();
+        }
         // Disable gimbal control while a depended motor is offline, otherwise a
         // stale feedback would drive the gimbal with an unbounded error.
         for (const auto& alive_input : depond_motor_alive_inputs_) {
@@ -111,7 +124,7 @@ public:
                 RCLCPP_WARN_THROTTLE(
                     get_logger(), *get_clock(), 2000, "%s is not alive, disabling gimbal control.",
                     alive_input.first.c_str());
-                return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetDisabled());
+                return disable_control();
             }
         }
 
@@ -130,13 +143,29 @@ public:
         const auto tag_aim_should_control =
             tag_aim_should_control_.ready() && *tag_aim_should_control_;
         const auto tag_aim_valid =
-            tag_aim_control_direction_.ready() && tag_aim_control_direction_->allFinite();
+            tag_aim_control_direction_.ready() && tag_aim_control_direction_->allFinite()
+            && !tag_aim_control_direction_->isZero(1e-9);
+
+        RCLCPP_INFO_THROTTLE(                                                   // 定期打印丢标前后的输入
+            get_logger(), *get_clock(), 500,                                    // 每 500 ms 最多打印一次
+            "Pitch handoff: tag_valid=%d stick_x=%+.4f mouse_x=%+.4f",            // 显示标签状态、俯仰摇杆及鼠标输入
+            static_cast<int>(tag_aim_should_control && tag_aim_valid),           // 1 表示有有效标签，0 表示已失效
+            joystick_left_->x(), mouse_velocity_->x());                         // 读取零偏补偿前的俯仰输入
+
         if (tag_aim_should_control && tag_aim_valid
             && (!tag_aim_requires_remote_ || auto_aim_requested)) {
-            return two_axis_gimbal_solver.update(
-                TwoAxisGimbalSolver::SetControlDirection(
-                    OdomImu::DirectionVector(*tag_aim_control_direction_)));
+            // Hold the previous command on entry. Cap elapsed time so a stalled tick
+            // cannot advance the target by the full duration of the stall.
+            const double dt = std::min(
+                std::chrono::duration<double>(now - last_tag_aim_update_.value_or(now)).count(),
+                0.005);
+            last_tag_aim_update_ = now;
+            const double alpha = -std::expm1(-dt / tag_aim_filter_time_constant_);
+            return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetFilteredControlDirection{
+                OdomImu::DirectionVector{*tag_aim_control_direction_}, alpha,
+                tag_aim_max_target_rate_ * dt});
         }
+        last_tag_aim_update_.reset();
 
         if (auto_aim_requested && should_control && valid_control) {
             return two_axis_gimbal_solver.update(
@@ -166,6 +195,11 @@ public:
     }
 
 private:
+    TwoAxisGimbalSolver::AngleError disable_control() {
+        last_tag_aim_update_.reset();
+        return two_axis_gimbal_solver.update(TwoAxisGimbalSolver::SetDisabled());
+    }
+
     static constexpr double nan_ = std::numeric_limits<double>::quiet_NaN();
 
     InputInterface<Eigen::Vector2d> joystick_left_;
@@ -182,6 +216,9 @@ private:
     InputInterface<bool> tag_aim_should_control_;
     InputInterface<Eigen::Vector3d> tag_aim_control_direction_;
     bool tag_aim_requires_remote_ = false;
+    double tag_aim_filter_time_constant_ = 0.15; // seconds
+    double tag_aim_max_target_rate_ = 0.60; // radians per second
+    std::optional<std::chrono::steady_clock::time_point> last_tag_aim_update_;
 
     TwoAxisGimbalSolver two_axis_gimbal_solver;
 

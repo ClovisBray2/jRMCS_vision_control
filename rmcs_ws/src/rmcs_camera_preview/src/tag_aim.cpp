@@ -71,6 +71,8 @@ public:
         publish_marker_ = get_parameter_or<bool>("publish_marker", true);
         marker_topic_ = get_parameter_or<std::string>("marker_topic", "/tag_aim/marker");
         optical_frame_ = get_parameter_or<std::string>("optical_frame", "camera");
+        
+        center_on_camera_ = get_parameter_or("center_on_camera",false);
 
         register_input("/tf", tf_);
         register_output("/tag_aim/should_control", should_control_, false);
@@ -127,10 +129,11 @@ public:
         using namespace rmcs_description;
         const auto p_target_odom =
             fast_tf::cast<OdomImu>(CameraLink::Position{ p_camera_link }, *tf_);
-        const auto p_muzzle_odom =
-            fast_tf::cast<OdomImu>(MuzzleLink::Position{ Eigen::Vector3d::Zero() }, *tf_);
+        const auto origin_odom = center_on_camera_
+            ? fast_tf::cast<OdomImu>(CameraLink::Position{ Eigen::Vector3d::Zero() }, *tf_)
+            : fast_tf::cast<OdomImu>(MuzzleLink::Position{ Eigen::Vector3d::Zero() }, *tf_);
 
-        Eigen::Vector3d direction = *p_target_odom - *p_muzzle_odom;
+        Eigen::Vector3d direction = *p_target_odom - *origin_odom;
         const double norm = direction.norm();
         if (!std::isfinite(norm) || norm < 1e-6) {
             *should_control_ = false;
@@ -256,6 +259,9 @@ private:
     double deadband_rad_ = 0.3 * std::numbers::pi / 180.0;
     std::chrono::duration<double> release_timeout_ { 0.3 };
     bool publish_marker_ = true;
+
+    bool center_on_camera_ = false;
+
     std::string marker_topic_ = "/tag_aim/marker";
     std::string optical_frame_ = "camera";
     bool optical_frame_warned_ = false;

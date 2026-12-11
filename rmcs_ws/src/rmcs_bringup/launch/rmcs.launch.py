@@ -60,22 +60,36 @@ class MyLaunchDescriptionEntity(LaunchDescriptionEntity):
             )
         )
 
+        robot_yaml=os.path.join(
+            FindPackageShare("rmcs_bringup").perform(context), #找到已安装的bringup包
+            "config",
+            robot_name + ".yaml",   
+        )
         entities.append(
             Node(
-                package="rmcs_executor",
-                executable="rmcs_executor",
-                parameters=[
-                    os.path.join(
-                        FindPackageShare("rmcs_bringup").perform(context),
-                        "config",
-                        robot_name + ".yaml",
-                    ),
-                ],
-                respawn=True,
-                respawn_delay=1.0,
-                output="log",  # stdout and stderr are logged to launch log file and stderr to the screen.
+                package="rmcs_executor",  #指定执行器所在的包
+                executable="rmcs_executor", # 读取硬件、云台和跟踪组件配置
+                parameters=[robot_yaml],  # 读取硬件、云台和跟踪组件配置   
+                respawn=True,  #执行器退出后由launch重启
+                respawn_delay=1.0, #等待1秒后重启
+                output="log",  # 日志输出到log文件
             )
         )
+
+        if robot_name == "mini-infantry":
+            tag_detect_script = os.path.join(
+                FindPackageShare("rmcs_camera_preview").perform(context),#找到已安装的相机预览包
+                "scripts", # 进入已安装的脚本目录
+                "tag_detect.py", # 选用现有的 ArUco 识别脚本
+            )
+            entities.append(        #把识别进程加入同一次启动
+                ExecuteProcess(
+                    cmd=[
+                        "python3","-X","faulthandler",tag_detect_script,
+                        "--ros-args","--params-file",robot_yaml],
+                    output="screen", #在终端显示识别日志
+                )
+            )
 
         # 标签测试配置（tag-test / *-tag-test）是相机/标签调试专用配置：额外拉起「复写纸点迹均值/方差实时统计」节点
         # （等价于 tag-var-live：强制点迹模式，画面里不识别 ArUco 标签；有点迹→发布纸面俯视图并标出点+1σ 椭圆，

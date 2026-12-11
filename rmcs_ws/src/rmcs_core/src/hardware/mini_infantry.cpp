@@ -29,6 +29,8 @@
 #include "hardware/device/dr16.hpp"
 #include "hardware/device/j_supercap.hpp"
 
+#include "hardware/device/remote_control.hpp"
+
 namespace rmcs_core::hardware {
 
 class MiniInfantry
@@ -57,6 +59,7 @@ public:
             *this, *command_component_, get_parameter("board_serial_top_board").as_string());
         bottom_board_ = std::make_unique<BottomBoard>(
             *this, *command_component_, get_parameter("board_serial_bottom_board").as_string());
+        remote_control_.register_dr16(&top_board_->dr16_);
     }
 
     ~MiniInfantry() override = default;
@@ -64,6 +67,7 @@ public:
     void update() override {
         top_board_->update();
         bottom_board_->update();
+        remote_control_.update();
     }
 
     void command_update() {
@@ -111,7 +115,7 @@ private:
             // TODO(hardware-migration): v2 used the GM6020 current-loop frame (raw_current_max
             // 16384). Confirm the physical pitch motor control mode on the real robot.
             gimbal_pitch_motor_.configure(
-                device::DjiMotor::Config{device::DjiMotor::Type::kGM6020, 1}.set_encoder_zero_point(
+                device::DjiMotor::Config{device::DjiMotor::Type::kGM6020Voltage, 1}.set_encoder_zero_point(
                     static_cast<int>(
                         mini_infantry.get_parameter("pitch_motor_zero_point").as_int())));
 
@@ -174,7 +178,7 @@ private:
                 .can_transmit(
                     Spec::kCans.kCan1, {.can_id = 0x200, .can_data = friction_packet.as_bytes()})
                 .can_transmit(
-                    Spec::kCans.kCan1, {.can_id = 0x1FF, .can_data = pitch_packet.as_bytes()});
+                    Spec::kCans.kCan1, {.can_id = gimbal_pitch_motor_.send_id(), .can_data = pitch_packet.as_bytes()});
         }
 
     private:
@@ -215,7 +219,11 @@ private:
 
         OutputInterface<rmcs_description::Tf>& tf_;
 
-        device::Bmi088Ekf imu_{device::Bmi088Ekf::Config{}};
+        device::Bmi088Ekf imu_{device::Bmi088Ekf::Config{  //配置上板IMU的实际安装方向
+            .body_to_sensor = (Eigen::Matrix3d{} <<
+                -1.0,0.0,0.0,
+                0.0,-1.0,0.0,
+                0.0,0.0,1.0).finished()}};
         device::BoardClockLifter board_clock_lifter_;
         device::Dr16 dr16_;
 
@@ -265,7 +273,7 @@ private:
 
             // TODO(hardware-migration): see the top-board note; v2 used the GM6020 current loop.
             gimbal_yaw_motor_.configure(
-                device::DjiMotor::Config{device::DjiMotor::Type::kGM6020, 2}.set_encoder_zero_point(
+                device::DjiMotor::Config{device::DjiMotor::Type::kGM6020Voltage, 2}.set_encoder_zero_point(
                     static_cast<int>(
                         mini_infantry.get_parameter("yaw_motor_zero_point").as_int())));
 
@@ -322,13 +330,13 @@ private:
                 chassis_wheel_motors_[3].generate_command()};
             auto yaw_feeder_packet = device::CanPacket8{
                 device::CanPacket8::PaddingQuarter{}, gimbal_yaw_motor_.generate_command(),
-                gimbal_bullet_feeder_.generate_command(), device::CanPacket8::PaddingQuarter{}};
+                device::CanPacket8::PaddingQuarter{}, device::CanPacket8::PaddingQuarter{}};
 
             board_->start_transmit()
                 .can_transmit(
                     Spec::kCans.kCan1, {.can_id = 0x200, .can_data = wheels_packet.as_bytes()})
                 .can_transmit(
-                    Spec::kCans.kCan1, {.can_id = 0x1FF, .can_data = yaw_feeder_packet.as_bytes()});
+                    Spec::kCans.kCan1, {.can_id = gimbal_yaw_motor_.send_id(), .can_data = yaw_feeder_packet.as_bytes()});
         }
 
     private:
@@ -407,6 +415,7 @@ private:
 
     rclcpp::Subscription<std_msgs::msg::Int32>::SharedPtr gimbal_calibrate_subscription_;
 
+    device::RemoteControl remote_control_{*this};
     std::unique_ptr<TopBoard> top_board_;
     std::unique_ptr<BottomBoard> bottom_board_;
 };

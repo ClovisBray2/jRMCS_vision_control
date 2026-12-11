@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <utility>
 
 #include <eigen3/Eigen/Geometry>
 #include <rmcs_description/tf_description.hpp>
@@ -71,6 +72,38 @@ public:
         }
 
         OdomImu::DirectionVector target_;
+    };
+
+    class SetFilteredControlDirection : public Operation {
+    public:
+        SetFilteredControlDirection(
+            OdomImu::DirectionVector target, double alpha, double max_step)
+            : target_(std::move(target))
+            , alpha_(alpha)
+            , max_step_(max_step) {}
+
+    private:
+        PitchLink::DirectionVector update(TwoAxisGimbalSolver& super) const override {
+            if (!super.control_enabled_) {
+                super.control_enabled_ = true;
+                return PitchLink::DirectionVector{Eigen::Vector3d::UnitX()};
+            }
+
+            // Use the previous command after the mechanical limits have been applied.
+            const auto& current = *super.control_direction_;
+            if (max_step_ <= 0.0)
+                return fast_tf::cast<PitchLink>(super.control_direction_, *super.tf_);
+
+            const Eigen::AngleAxisd remaining{
+                Eigen::Quaterniond::FromTwoVectors(current, *target_)};
+            const double step = std::min(alpha_ * remaining.angle(), max_step_);
+            const Eigen::Vector3d filtered = Eigen::AngleAxisd{step, remaining.axis()} * current;
+            return fast_tf::cast<PitchLink>(OdomImu::DirectionVector{filtered}, *super.tf_);
+        }
+
+        OdomImu::DirectionVector target_;
+        double alpha_;
+        double max_step_;
     };
 
     class SetControlShift : public Operation {
