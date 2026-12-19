@@ -62,13 +62,22 @@ public:
             "/gimbal/bullet_feeder/control_velocity", bullet_feeder_control_velocity_, nan_);
 
         register_output("/gimbal/shooter/mode", shoot_mode_, rmcs_msgs::ShootMode::AUTOMATIC);
+
+        // 调试（Float64，经 value_broadcaster 转出）：额度 / 模式 / 单发计数
+        register_output("/debug/bullet_feeder/allowance", allowance_debug_, 0.0);
+        register_output("/debug/bullet_feeder/mode", mode_debug_, 0.0);
+        register_output("/debug/bullet_feeder/single_counter", single_counter_debug_, 0.0);
     }
 
     void before_updating() override {
         if (!should_shoot_.ready())
-            should_shoot_.bind_directly(false);
-        if (!single_shoot_.ready())
-            single_shoot_.bind_directly(false);
+            should_shoot_.make_and_bind_directly(false);
+        if (!single_shoot_.ready()) {
+            // 没有自瞄组件发布 /auto_aim/single_shoot 时（如标签测试链路），
+            // 可用参数把单发模式固定下来；比赛配置保持默认 false。
+            single_shoot_.make_and_bind_directly(
+                get_parameter_or("single_shot_default", false));
+        }
         if (!control_bullet_allowance_limited_by_heat_.ready()) {
             RCLCPP_WARN(
                 get_logger(),
@@ -139,6 +148,7 @@ public:
             }
 
             update_bullet_feeder_velocity(bullet_allowance);
+            last_allowance_ = bullet_allowance;
         }
 
         last_switch_right_ = switch_right;
@@ -146,11 +156,18 @@ public:
         last_mouse_ = mouse;
         last_keyboard_ = keyboard;
         last_should_shoot_ = current_should_shoot;
+
+        if (debug_counter_++ % 20 == 0) {
+            *allowance_debug_ = static_cast<double>(last_allowance_);
+            *mode_debug_ = static_cast<double>(static_cast<int>(*shoot_mode_));
+            *single_counter_debug_ = static_cast<double>(single_shot_stop_counter_);
+        }
     }
 
 private:
     void reset_all_controls() {
         *shoot_mode_ = rmcs_msgs::ShootMode::AUTOMATIC;
+        last_allowance_ = 0;
 
         *bullet_feeder_control_velocity_ = nan_;
     }
@@ -254,6 +271,13 @@ private:
     OutputInterface<rmcs_msgs::ShootMode> shoot_mode_;
 
     OutputInterface<double> bullet_feeder_control_velocity_;
+
+    // 调试输出
+    OutputInterface<double> allowance_debug_;
+    OutputInterface<double> mode_debug_;
+    OutputInterface<double> single_counter_debug_;
+    std::int64_t last_allowance_ = 0;
+    int debug_counter_ = 0;
 };
 
 } // namespace rmcs_core::controller::shooting

@@ -33,6 +33,8 @@ rmcs_executor:
       - rmcs::AutoAimCapturerComponent -> auto_aim_capturer
       - rmcs::CameraPreviewComponent -> camera_preview
       - rmcs::TagAimComponent -> tag_aim
+      # 瞄准 -> 自动开火：标签锁定且枪管静止后请求摩擦轮，摩擦轮就绪后放行拨弹
+      - rmcs::TagFireController -> tag_fire
 
       - rmcs_core::controller::gimbal::SimpleGimbalController -> gimbal_controller
       - rmcs_core::controller::gimbal::DualYawSolver -> dual_yaw_solver
@@ -42,6 +44,26 @@ rmcs_executor:
       - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
       # 测试专用摩擦前馈（与 pitch-only 配置相同，消除低速起步的“停-窜”抖动）
       - rmcs_core::controller::pid::FrictionFeedforward -> pitch_friction_feedforward
+
+      # ===== 火控链路（台架测试）=====
+      # 遥控输入来自 dual_infantry_hardware 的 DebugRemote（debug_remote_enable: true）：
+      #   /debug/remote/friction true  摩擦轮开关（Bool 上升沿翻转）
+      #   /debug/remote/attack true    开火（等价 mouse.left + 左拨杆 DOWN）
+      #   /debug/remote/track true     自瞄跟踪意图（等价 mouse.right）
+      #   /debug/remote/stop true      急停（双拨杆 DOWN，摩擦轮和拨弹盘停转）
+      #
+      # 链路：FrictionWheelController（摩擦轮 + 出弹检测 friction_ready/bullet_fired）
+      #       -> HeatController（热量 -> 弹量额度）
+      #       -> BulletFeederController17mm（拨弹盘速度 / 卡弹反转）
+      # referee_status 只为提供 /referee/shooter/{cooling,heat_limit}；
+      # 实验室没有裁判系统时两者为 0，由 heat_controller.debug_bullet_allowance 绕过。
+      - rmcs_core::referee::Status -> referee_status
+      - rmcs_core::controller::shooting::FrictionWheelController -> friction_wheel_controller
+      - rmcs_core::controller::shooting::HeatController -> heat_controller
+      - rmcs_core::controller::shooting::BulletFeederController17mm -> bullet_feeder_controller
+      - rmcs_core::controller::pid::PidController -> left_friction_velocity_pid_controller
+      - rmcs_core::controller::pid::PidController -> right_friction_velocity_pid_controller
+      - rmcs_core::controller::pid::PidController -> bullet_feeder_velocity_pid_controller
 
       # 只提供 /chassis/control_mode 和 /chassis/is_spinning_forward
       - rmcs_core::controller::chassis::KeyboardChassisTeleop -> chassis_controller
@@ -85,6 +107,15 @@ value_broadcaster:
       - /gimbal/bottom_yaw/target_angle_velocity
       - /gimbal/bottom_yaw/control_torque
       - /debug/sliding_value
+      # 火控监控：摩擦轮实际转速 / 拨弹盘实际与目标转速
+      - /gimbal/left_friction/velocity
+      - /gimbal/right_friction/velocity
+      - /gimbal/bullet_feeder/velocity
+      - /gimbal/bullet_feeder/control_velocity
+      # 拨弹控制器内部状态（调试）：弹量额度 / 射击模式 / 单发计数
+      - /debug/bullet_feeder/allowance
+      - /debug/bullet_feeder/mode
+      - /debug/bullet_feeder/single_counter
 
 
 dual_infantry_hardware:
@@ -215,7 +246,10 @@ pitch_velocity_pid_controller:
     feedforward: /gimbal/pitch/friction_feedforward
     kp: 1.2
     ki: 0.0
-    kd: 15.0
+    # kd 15 -> 8：实测向下运动（逆重力，前馈 0.68 N·m）时速度环把
+    # 粘滑产生的速度纹波放大成 25Hz 力矩尖峰（力矩在 0.1~0.7 间跳）。
+    # 先减半验证是否是抖动主因；若变差改回 15。
+    kd: 8.0
     integral_min: -2.0
     integral_max: 2.0
     # 诊断用安全限幅（比赛为 ±1.5）
@@ -235,12 +269,90 @@ pitch_friction_feedforward:
     deadband: 0.02
     # 兼容旧参数：未显式给 torque_positive/negative 时用这个值
     torque: 0.30
-    # 再加一档：向下合计约 0.68 N·m（bias 0.28 + torque_positive 0.40），
-    # 总力矩上限约 1.48，接近比赛/硬件 1.5。若向下过冲，先把 bias 降回 0.24。
+    # 向下前馈整定：0.40 时运动速度是指令的 1.45~1.65 倍、停下过冲 2~6°；
+    # 0.25 时降到 1.22 倍，体感可接受。
+    # 试过 0.15：数据上角度高频抖动更小（0.56->0.33°），但向下只有指令速度的
+    # 0.72 倍、PID 一直补 +0.36 N·m，体感发肉，实车对比后回退到 0.25。
     bias: 0.28
-    torque_positive: 0.40
+    torque_positive: 0.25
     torque_negative: 0.16
     smoothing: 0.1
+
+
+# =============================================================================
+# 火控链路参数（与比赛配置 dual-infantry.yaml 一致，仅热量部分改为台架模式）
+# =============================================================================
+
+# 摩擦轮：目标转速 600 rad/s，软启停 1 秒（防止瞬间大电流/打滑）
+friction_wheel_controller:
+  ros__parameters:
+    friction_wheels:
+      - /gimbal/left_friction
+      - /gimbal/right_friction
+    friction_velocities:
+      - 600.0
+      - 600.0
+    friction_soft_start_stop_time: 1.0
+
+
+# 热量控制：正常公式 = (heat_limit - heat - reserved) / heat_per_shot
+heat_controller:
+  ros__parameters:
+    heat_per_shot: 10000
+    reserved_heat: 20000
+    # 实验室没有裁判系统：/referee/shooter/heat_limit = 0，正常公式会算出 0 发。
+    # >= 0 时直接作为弹量额度（绕过热量限制）；接上裁判系统后改回 -1。
+    debug_bullet_allowance: 100
+
+
+# 拨弹盘：8 发/圈，正常 12 Hz / 余量不足 10 Hz；
+# 卡弹检测：工作转速下实测转速低于指令一半持续一段时间 -> 反转排弹。
+bullet_feeder_controller:
+  ros__parameters:
+    bullets_per_feeder_turn: 8.0
+    shot_frequency: 12.0
+    safe_shot_frequency: 10.0
+    eject_frequency: 10.0
+    eject_time: 0.15
+    deep_eject_frequency: 15.0
+    deep_eject_time: 0.20
+    single_shot_max_stop_delay: 2.0
+    # 没有自瞄组件发布 /auto_aim/single_shoot 时，用这个参数固定单发模式：
+    # true = 每次"瞄准稳定"(should_shoot 上升沿) 只放行一发，检测到出弹即关窗；
+    # 空弹测试没有出弹检测，会按 single_shot_max_stop_delay(2s) 转一次。
+    single_shot_default: true
+    bullet_allowance_default: 100
+
+
+left_friction_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/left_friction/velocity
+    setpoint: /gimbal/left_friction/control_velocity
+    control: /gimbal/left_friction/control_torque
+    kp: 0.003436926
+    ki: 0.0
+    kd: 0.0
+
+
+right_friction_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/right_friction/velocity
+    setpoint: /gimbal/right_friction/control_velocity
+    control: /gimbal/right_friction/control_torque
+    kp: 0.003436926
+    ki: 0.0
+    kd: 0.0
+
+
+bullet_feeder_velocity_pid_controller:
+  ros__parameters:
+    measurement: /gimbal/bullet_feeder/velocity
+    setpoint: /gimbal/bullet_feeder/control_velocity
+    control: /gimbal/bullet_feeder/control_torque
+    # 迁移 v2 时漏掉的增益，原值全 0 导致力矩恒为 0（看起来像卡弹）
+    kp: 1.0
+    ki: 0.0
+    kd: 20.0
 
 
 # 相机采集：Hik 相机 -> /gimbal/auto_aim/camera_frame（进程内事件）
@@ -282,15 +394,40 @@ tag_aim:
     smoothing: 0.5
     # 0.5° 太小，几乎滤不掉手抖；1.0° 在 1m 处约 1.7cm，不影响瞄准。
     deadband_deg: 1.0
-    # 漏检保持时间：太长会在视觉断掉后继续顶着 1 秒前的旧方向，
-    # 新帧一来目标跳变 -> 云台甩一下。缩到 0.5 s，兼顾覆盖短暂漏检与及时松手。
-    release_timeout: 0.5
+    # 漏检保持时间：0.4 s 只覆盖单帧漏检（视觉 10~15 Hz，单帧约 70~100 ms），
+    # 标签真正丢失后立即松手，不再朝旧方向惯性追一会儿。
+    release_timeout: 0.4
     # ArUco 单标记在 0.3~0.5 m 会有位姿跳变；限制方向变化速度，
     # 避免一次错误位姿把云台甩出十几度。0 表示不限速。
     max_direction_rate_deg: 120.0
     publish_marker: true
     marker_topic: "/tag_aim/marker"
     optical_frame: "camera"
+
+
+# 瞄准 -> 自动开火：把"标签锁定 + 枪管静止"翻译成摩擦轮请求和 should_shoot。
+# 流程：跟踪意图下看到标签 -> friction_request=true 摩擦轮软启动(1s)
+#       -> 枪管静止且误差小并保持 stable_time -> should_shoot=true -> 拨弹盘 12Hz
+# 台架启动顺序：先发 /debug/remote/track true（等价按住右拨杆 UP），再让标签入画面。
+tag_fire:
+  ros__parameters:
+    # "枪管静止"判定：IMU 角速度 + 瞄准误差必须同时小于阈值
+    yaw_velocity_threshold: 0.20      # rad/s（约 11°/s）
+    pitch_velocity_threshold: 0.15    # rad/s（约 8.6°/s）
+    yaw_error_threshold_deg: 2.0
+    pitch_error_threshold_deg: 2.0
+    # 必须稳定持续的时间（秒），防止路过目标时误触发
+    stable_time: 0.15
+    # false = 不做"枪管静止"判定：识别到标签立即放行开火（出弹最快，
+    # 但云台还在转向时就会拨弹，第一发可能打偏）。比赛请保持 true。
+    require_stable: false
+    # 摩擦轮只由"跟踪意图"控制：发出 track true 就起转（软启动约 1s），
+    # 锁定后拨弹立即开始，不用再等摩擦轮起转；松开跟踪才软停。
+    # 是否要求跟踪意图（鼠标右键 / 右拨杆 UP）。
+    # false = 全自动演示模式：上电后摩擦轮常转，标签锁定且枪管稳定即自动单发，
+    # 不需要任何遥控指令。危险性高：只用于台架，枪口务必指向安全方向，
+    # 急停用 /debug/remote/stop true（双拨杆 DOWN，会同时停云台/摩擦轮/拨弹）。
+    requires_track_intent: false
 
 
 # 只为满足 dual_yaw_solver 的必需输入，速度限幅 0 保证底盘不动

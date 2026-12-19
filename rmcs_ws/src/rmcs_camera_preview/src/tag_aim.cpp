@@ -13,6 +13,7 @@
 #include <geometry_msgs/msg/vector3_stamped.hpp>
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
+#include <rclcpp/time.hpp>
 #include <rclcpp/node_options.hpp>
 #include <rclcpp/publisher.hpp>
 #include <rclcpp/qos.hpp>
@@ -116,10 +117,14 @@ public:
             update_dt = 0.001;
         update_dt = std::clamp(update_dt, 1e-4, 0.05);
 
-        if (!target || now - target->timestamp > release_timeout_) {
+        // 目标年龄用消息里的曝光时间戳（不是收到时间）：晚到/排队的旧帧会立刻判为过期，
+        // 不会把旧位置当成新目标。
+        if (!target
+            || (get_clock()->now() - target->stamp).seconds() > release_timeout_.count()) {
             *should_control_ = false;
             has_last_direction_ = false;
             has_published_ = false;
+            has_target_odom_ = false;
             return;
         }
 
@@ -128,24 +133,37 @@ public:
             *should_control_ = false;
             has_last_direction_ = false;
             has_published_ = false;
+            has_target_odom_ = false;
             return;
         }
 
-        // 标签中心在相机光学系下的位置 -> camera_link（pitch_link 的相机外参帧）
-        // 光学系: x 右, y 下, z 前；camera_link: x 前, y 左, z 上。
-        static const Eigen::Matrix3d kOpticalToCameraLink =
-            (Eigen::Matrix3d() << 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0).finished();
-        const Eigen::Vector3d p_camera_link = kOpticalToCameraLink * target->position_optical;
+        // 每帧新检测只换算一次到 odom_imu 并缓存。
+        // 反例：若每拍都用"相机系下的旧目标 + 当前 TF"重算，云台转动会让目标跟着转，
+        // 云台越快目标越偏，形成正反馈（甩飞）。缓存 odom 点后目标在世界系静止。
+        if (!has_target_odom_ || target->stamp != target_odom_stamp_) {
+            // 标签中心在相机光学系下的位置 -> camera_link（pitch_link 的相机外参帧）
+            // 光学系: x 右, y 下, z 前；camera_link: x 前, y 左, z 上。
+            static const Eigen::Matrix3d kOpticalToCameraLink =
+                (Eigen::Matrix3d() << 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0)
+                    .finished();
+            const Eigen::Vector3d p_camera_link =
+                kOpticalToCameraLink * target->position_optical;
+
+            using namespace rmcs_description;
+            const auto p_target_odom =
+                fast_tf::cast<OdomImu>(CameraLink::Position{ p_camera_link }, *tf_);
+            target_odom_ = *p_target_odom;
+            target_odom_stamp_ = target->stamp;
+            has_target_odom_ = true;
+        }
 
         // 世界系（odom_imu）下：枪口指向标签的方向 = 标签位置 - 枪口原点位置。
         // 用枪口而不是相机原点，消除相机相对枪口 / pitch 轴的安装平移带来的固定偏角。
         using namespace rmcs_description;
-        const auto p_target_odom =
-            fast_tf::cast<OdomImu>(CameraLink::Position{ p_camera_link }, *tf_);
         const auto p_muzzle_odom =
             fast_tf::cast<OdomImu>(MuzzleLink::Position{ Eigen::Vector3d::Zero() }, *tf_);
 
-        Eigen::Vector3d direction = *p_target_odom - *p_muzzle_odom;
+        Eigen::Vector3d direction = target_odom_ - *p_muzzle_odom;
         const double norm = direction.norm();
         if (!std::isfinite(norm) || norm < 1e-6) {
             *should_control_ = false;
@@ -200,7 +218,7 @@ public:
 
         if (marker_pub_ && now - last_marker_time_ >= std::chrono::milliseconds{ 100 }) {
             last_marker_time_ = now;
-            publish_marker(*p_target_odom, target->distance);
+            publish_marker(target_odom_, target->distance);
         }
     }
 
@@ -208,10 +226,19 @@ private:
     struct Target {
         Eigen::Vector3d position_optical{ Eigen::Vector3d::Zero() };
         double distance = 0.0;
-        std::chrono::steady_clock::time_point timestamp{};
+        rclcpp::Time stamp{ 0, 0, RCL_ROS_TIME };
     };
 
     void on_markers(const visualization_msgs::msg::MarkerArray& msg) {
+        // 使用消息里的曝光时间戳（tag_detect 从图像 header 复制到每个 marker）。
+        // 没有有效时间戳时退回当前时间。
+        rclcpp::Time stamp = now();
+        if (!msg.markers.empty()) {
+            const auto& header_stamp = msg.markers.front().header.stamp;
+            if (header_stamp.sec != 0 || header_stamp.nanosec != 0)
+                stamp = rclcpp::Time{ header_stamp };
+        }
+
         std::optional<Target> best;
         for (const auto& marker : msg.markers) {
             if (marker.ns != "tag" || marker.type != visualization_msgs::msg::Marker::CUBE)
@@ -235,7 +262,7 @@ private:
             }
 
             if (!best || distance < best->distance) {
-                best = Target{ position, distance, std::chrono::steady_clock::now() };
+                best = Target{ position, distance, stamp };
             }
         }
 
@@ -244,7 +271,8 @@ private:
         // 由 release_timeout 统一决定何时放手；否则 should_control 会在一次漏检时
         // 立刻变 false，云台就在"放手/接管"之间反复跳，表现为跟随一顿一顿。
         std::lock_guard lock{ mutex_ };
-        if (best)
+        // 只接受比当前目标更新的帧：晚到的旧帧不能覆盖新结果。
+        if (best && (!target_ || best->stamp >= target_->stamp))
             target_ = best;
     }
 
@@ -323,6 +351,11 @@ private:
     bool has_last_direction_ = false;
     Eigen::Vector3d last_direction_{ Eigen::Vector3d::UnitX() };
     bool has_published_ = false;
+    // 目标点在 odom_imu 下的缓存（每次新检测更新一次），避免逐拍用当前 TF
+    // 重算旧相机系目标导致云台转动时目标漂移。
+    bool has_target_odom_ = false;
+    Eigen::Vector3d target_odom_{ Eigen::Vector3d::Zero() };
+    rclcpp::Time target_odom_stamp_{ 0, 0, RCL_ROS_TIME };
     Eigen::Vector3d last_published_{ Eigen::Vector3d::UnitX() };
     std::chrono::steady_clock::time_point last_marker_time_{};
 };

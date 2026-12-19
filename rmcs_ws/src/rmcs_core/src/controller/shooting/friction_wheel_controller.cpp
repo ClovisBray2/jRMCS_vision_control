@@ -32,6 +32,10 @@ public:
         register_input("/remote/switch/left", switch_left_);
         register_input("/remote/keyboard", keyboard_);
 
+        // 可选：自动请求（例如 TagFireController 判定"已瞄准"）。
+        // 未接线时完全保持原来的手动开关行为；接线后 实际使能 = 手动开关 OR 自动请求。
+        register_input("/gimbal/friction_request", friction_request_, false);
+
         auto friction_wheels = get_parameter("friction_wheels").as_string_array();
         auto friction_working_velocities = get_parameter("friction_velocities").as_double_array();
         if (friction_wheels.size() != friction_working_velocities.size())
@@ -95,11 +99,12 @@ public:
 
             if ((!last_keyboard_.v && keyboard.v)
                 || (last_switch_left_ == Switch::MIDDLE && switch_left == Switch::UP)) {
-                friction_enabled_ = !friction_enabled_;
+                manual_friction_enabled_ = !manual_friction_enabled_;
             }
 
-            update_friction_velocities();           //软启动百分比 ±0.001，乘 600 得到目标转速
-            update_friction_status();               //判断 ready / jammed / fired
+            const bool enabled = friction_enabled();
+            update_friction_velocities(enabled);    //软启动百分比 ±0.001，乘 600 得到目标转速
+            update_friction_status(enabled);        //判断 ready / jammed / fired
             if (*friction_jammed_)
                 RCLCPP_INFO(logger_, "Friction Jammed!");
             if (*bullet_fired_)
@@ -111,9 +116,14 @@ public:
         }
     }
 
+    bool friction_enabled() const {
+        return manual_friction_enabled_
+            || (friction_request_.ready() && *friction_request_);
+    }
+
 private:
     void reset_all_controls() {
-        friction_enabled_ = false;       //把摩擦轮的总开关关掉
+        manual_friction_enabled_ = false;       //把摩擦轮的手动开关关掉
 
         last_primary_friction_velocity_ = nan_;
         primary_friction_velocity_decrease_integral_ = 0;
@@ -132,7 +142,7 @@ private:
             *friction_working_velocity_outputs_[i] = friction_working_velocities_[i];
     }
 
-    void update_friction_velocities() {
+    void update_friction_velocities(bool enabled) {
         if (std::isnan(friction_soft_start_stop_percentage_)) {
             friction_soft_start_stop_percentage_ = 0.0;
             for (size_t i = 0; i < friction_count_; i++)
@@ -141,7 +151,7 @@ private:
             friction_soft_start_stop_percentage_ /= static_cast<double>(friction_count_);
         }
         friction_soft_start_stop_percentage_ +=
-            friction_enabled_ ? friction_soft_start_stop_step_ : -friction_soft_start_stop_step_;
+            enabled ? friction_soft_start_stop_step_ : -friction_soft_start_stop_step_;
         friction_soft_start_stop_percentage_ =
             std::clamp(friction_soft_start_stop_percentage_, 0.0, 1.0);
 
@@ -150,17 +160,17 @@ private:
                 friction_soft_start_stop_percentage_ * friction_working_velocities_[i];
     }
 
-    void update_friction_status() {
+    void update_friction_status(bool enabled) {
         *friction_ready_ = *friction_jammed_ = *bullet_fired_ = false;
 
-        if (!friction_enabled_)
+        if (!enabled)
             return;
         if (friction_soft_start_stop_percentage_ < 1.0)
             return;
 
         if (detect_friction_faulty()) {
             if (friction_faulty_count_ == 200) {
-                friction_enabled_ = false;
+                manual_friction_enabled_ = false;
                 *friction_jammed_ = true;
             } else {
                 friction_faulty_count_++;
@@ -169,6 +179,10 @@ private:
             return;
         }
 
+        // 连续故障计数：转速恢复后清零。
+        // 原来从不清零，累计到 200 后（一次 0.2s 的掉速就够）会永久处于"触发即判卡弹"
+        // 的状态，之后任何一次瞬时掉速都会直接关掉手动摩擦轮开关。
+        friction_faulty_count_ = 0;
         *friction_ready_ = true;
         *bullet_fired_ = detect_bullet_fire();
     }
@@ -224,7 +238,9 @@ private:
     std::unique_ptr<InputInterface<double>[]> friction_velocities_;
     std::unique_ptr<OutputInterface<double>[]> friction_working_velocity_outputs_;
 
-    bool friction_enabled_ = false;
+    bool manual_friction_enabled_ = false;
+    // 自动请求（可选输入）：TagFireController 判定"已瞄准"时置 true
+    InputInterface<bool> friction_request_;
 
     double friction_soft_start_stop_step_;
     double friction_soft_start_stop_percentage_ = nan_;
