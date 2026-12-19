@@ -1,0 +1,59 @@
+# =============================================================================
+# 只读监控配置（不输出任何力矩）
+#   ros2 launch rmcs_bringup rmcs.launch.py robot:=dual-infantry-monitor
+#
+# 只加载硬件 + 话题广播，不加载任何 gimbal / chassis 控制器：
+#   - /gimbal/*/control_torque 没有发布者 -> 电机收到 0 力矩（pitch 为 DM 失能帧）
+#   - 用来确认 top/bottom yaw、pitch 的零点与角度读数是否合理
+#
+# 观察：
+#   ros2 topic echo /gimbal/top_yaw/angle
+#   ros2 topic echo /gimbal/bottom_yaw/angle
+#   ros2 topic echo /gimbal/pitch/angle
+# =============================================================================
+
+rmcs_executor:
+  ros__parameters:
+    update_rate: 1000.0
+    components:
+      - rmcs_core::hardware::DualInfantry -> dual_infantry_hardware
+      - rmcs_core::broadcaster::ValueBroadcaster -> value_broadcaster
+
+
+value_broadcaster:
+  ros__parameters:
+    publish_divider: 10
+    forward_list:
+      # yaw
+      - /gimbal/top_yaw/angle
+      - /gimbal/top_yaw/raw_angle
+      - /gimbal/top_yaw/velocity
+      - /gimbal/bottom_yaw/angle
+      - /gimbal/bottom_yaw/velocity
+      # pitch
+      - /gimbal/pitch/angle
+      - /gimbal/pitch/raw_angle
+      - /gimbal/pitch/velocity
+      - /gimbal/pitch/error_code
+      # 板载 IMU（用于对照）
+      - /debug/top_board/imu_roll
+      - /debug/top_board/imu_pitch
+      - /debug/top_board/imu_yaw
+
+
+dual_infantry_hardware:
+  ros__parameters:
+    board_serial_top_board: "D4-2EEA-E236-F8E4-62C8-9974-F3A5"
+    board_serial_bottom_board: "D4-7C74-3B6F-7B82-B341-E573-0470"
+
+    debug_remote_enable: false
+
+    bottom_yaw_motor_zero_point: 6705
+    top_yaw_motor_zero_point: 7850
+    pitch_motor_zero_point: 29524
+
+    imu_bias_x: 3
+    imu_bias_y: 8
+    imu_bias_z: 2
+
+    camera_sync_gpio_channel: -1

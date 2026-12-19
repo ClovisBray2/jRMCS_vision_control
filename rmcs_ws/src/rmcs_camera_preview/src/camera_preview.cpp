@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #include <pluginlib/class_list_macros.hpp>
+#include <rclcpp/duration.hpp>
 #include <rclcpp/logger.hpp>
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
@@ -66,7 +68,17 @@ private:
         const auto out_height = kInHeight / scale_;
 
         auto message          = sensor_msgs::msg::Image{ };
-        message.header.stamp  = get_clock()->now();
+        // 图像时间戳用"曝光时刻"而不是"发布时刻"：排队晚处理的旧帧不会伪装成刚拍，
+        // 下游（tag_detect -> tag_aim）据此判断目标新鲜度，避免把旧位置当新位置。
+        const auto ros_now = get_clock()->now();
+        message.header.stamp = ros_now;
+        if (frame->exposure_timestamp.time_since_epoch().count() > 0) {
+            const double exposure_age =
+                std::chrono::duration<double>(now - frame->exposure_timestamp).count();
+            // 允许很大的 age：越旧的帧越应该被判过期，不能重新盖成"现在"。
+            if (std::isfinite(exposure_age) && exposure_age >= 0.0)
+                message.header.stamp = ros_now - rclcpp::Duration::from_seconds(exposure_age);
+        }
         message.header.frame_id = "camera";
         message.height        = out_height;
         message.width         = out_width;

@@ -5,4 +5,7 @@
   <class type="rmcs::TagAimComponent" base_class_type="rmcs_executor::Component">
     <description>Converts ArUco tag poses from the tag_detect node into a gimbal aim direction for visual-tag aiming (no fire control).</description>
   </class>
+  <class type="rmcs::TagFireController" base_class_type="rmcs_executor::Component">
+    <description>Turns tag aim lock plus a still barrel into friction-wheel requests and automatic feeding (should_shoot).</description>
+  </class>
 </library>

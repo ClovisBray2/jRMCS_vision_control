@@ -36,6 +36,11 @@ public:
         set_pid_parameter(top_yaw_angle_pid_, "top_yaw_angle");
         set_pid_parameter(top_yaw_velocity_pid_, "top_yaw_velocity");
 
+        // GM6020 的速度反馈是 1 rpm 量化的；速度环 kp 提高后会把每个台阶放大成
+        // 约 0.1 N·m 的力矩跳变，听起来是高频嗡嗡声。进速度环前先做一阶低通。
+        top_yaw_velocity_filter_alpha_ =
+            get_parameter_or("top_yaw_velocity_filter_alpha", 0.2);
+
         get_parameter("bottom_yaw_smc_c", smc_c_);
         get_parameter("bottom_yaw_smc_k", smc_k_);
         get_parameter("bottom_yaw_smc_epsilon", smc_epsilon_);
@@ -51,7 +56,10 @@ public:
         register_input("/gimbal/top_yaw/target_angle_velocity", top_yaw_target_velocity_);
         register_input("/gimbal/bottom_yaw/target_angle_velocity", bottom_yaw_target_velocity_);
 
-        register_input("/gimbal/yaw/velocity_imu", gimbal_yaw_velocity_imu_);
+        // top yaw 速度环必须用 top 关节自己的速度。原来用 /gimbal/yaw/velocity_imu
+        // （整个云台的世界 yaw 角速度）：bottom 一转，世界速度就大于 top 的期望速度，
+        // 误差变负，top 反而刹车，几乎不参与转动（实测慢转 +17° 时 top 只动 0.4°）。
+        register_input("/gimbal/top_yaw/velocity", top_yaw_velocity_);
         register_input("/gimbal/bottom_yaw/estimated_velocity", estimated_bottom_yaw_velocity_);
 
         register_output("/gimbal/top_yaw/control_torque", top_yaw_control_torque_, 0.0);
@@ -89,8 +97,14 @@ public:
         double desired_top_vel =
             top_yaw_angle_pid_.update(filter::wrap_to_pi(*top_yaw_target_error_))
             + *top_yaw_target_velocity_;
+        // 反馈用 top 关节速度（与 desired_top_vel 同一坐标系）。
+        // 注意：top_yaw_target_velocity_ 来自 control_angle_velocity，当前该输入
+        // 不存在时被置 0，所以这里等价于纯角度环输出。
+        // 先一阶低通：alpha=0.2 @1kHz 约 31Hz 截止，削掉 1 rpm 量化台阶。
+        top_yaw_velocity_filtered_ +=
+            top_yaw_velocity_filter_alpha_ * (*top_yaw_velocity_ - top_yaw_velocity_filtered_);
         *top_yaw_control_torque_ =
-            top_yaw_velocity_pid_.update(desired_top_vel - *gimbal_yaw_velocity_imu_);
+            top_yaw_velocity_pid_.update(desired_top_vel - top_yaw_velocity_filtered_);
 
         double e = filter::wrap_to_pi(*bottom_yaw_target_error_);
         double de = *bottom_yaw_target_velocity_ - *estimated_bottom_yaw_velocity_;
@@ -131,10 +145,14 @@ private:
 
     double top_yaw_angle_limit_ = 0.9;
 
+    // 一阶低通：削掉 GM6020 1 rpm 量化速度引起的力矩台阶
+    double top_yaw_velocity_filter_alpha_ = 0.2;
+    double top_yaw_velocity_filtered_ = 0.0;
+
     InputInterface<double> top_yaw_target_error_, bottom_yaw_target_error_;
     InputInterface<double> top_yaw_target_velocity_, bottom_yaw_target_velocity_;
     InputInterface<double> estimated_bottom_yaw_velocity_;
-    InputInterface<double> gimbal_yaw_velocity_imu_;
+    InputInterface<double> top_yaw_velocity_;
 
     OutputInterface<double> top_yaw_control_torque_, bottom_yaw_control_torque_;
 

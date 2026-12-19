@@ -1,0 +1,55 @@
+{
+  "configById": {
+    "3D!tag": {
+      "foxglovePanelTitle": "Tag 3D",
+      "topics": {
+        "/tag_detect/markers": {
+          "visible": true
+        },
+        "/tf": {
+          "visible": true
+        }
+      },
+      "fixedFrame": "camera",
+      "followTf": "camera",
+      "followMode": "follow-pose",
+      "scene": {
+        "backgroundColor": "#15171c",
+        "labelScaleFactor": 1,
+        "meshUpAxis": "z_up",
+        "syncCamera": false,
+        "transforms": {
+          "visible": true,
+          "showLabel": true,
+          "axisSize": 0.1,
+          "offsetReferenceFrame": "parent"
+        }
+      },
+      "cameraState": {
+        "perspective": true,
+        "distance": 1.2,
+        "phi": 55,
+        "thetaOffset": -90,
+        "targetOffset": [0, 0, 0],
+        "fovy": 45,
+        "near": 0.01,
+        "far": 100,
+        "logDepth": false
+      },
+      "layers": {
+        "grid": {
+          "visible": true,
+          "layerId": "foxglove.Grid",
+          "label": "Grid",
+          "instanceId": "grid"
+        }
+      }
+    }
+  },
+  "layout": "3D!tag",
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1.0
+  }
+}

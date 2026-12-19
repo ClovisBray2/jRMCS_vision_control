@@ -30,6 +30,8 @@ rmcs_executor:
 
       - rmcs_core::controller::pid::ErrorPidController -> pitch_angle_err_pid_controller
       - rmcs_core::controller::pid::PidController -> pitch_velocity_pid_controller
+      # 测试专用摩擦前馈（与 pitch-only 配置相同，消除低速起步的“停-窜”抖动）
+      - rmcs_core::controller::pid::FrictionFeedforward -> pitch_friction_feedforward
 
       # 只提供 /chassis/control_mode 和 /chassis/is_spinning_forward
       - rmcs_core::controller::chassis::KeyboardChassisTeleop -> chassis_controller
@@ -45,16 +47,21 @@ value_broadcaster:
       - /gimbal/pitch/raw_angle
       - /gimbal/pitch/angle
       - /gimbal/pitch/velocity_filtered
+      # 诊断用：IMU 的 pitch 速度（控制内部本来就用它）
+      - /gimbal/pitch/velocity_imu
       - /gimbal/pitch/control_angle_error
       - /gimbal/pitch/control_velocity
       - /gimbal/pitch/control_torque
       - /gimbal/pitch/torque
+      # 前馈力矩（仅测试）
+      - /gimbal/pitch/friction_feedforward
       - /gimbal/pitch/error_code
       # yaw
       - /gimbal/yaw/control_angle_error
       - /gimbal/yaw/angle
       - /gimbal/yaw/velocity
       - /gimbal/yaw/velocity_imu
+      - /debug/top_board/imu_yaw
       - /gimbal/top_yaw/angle
       - /gimbal/top_yaw/velocity
       - /gimbal/top_yaw/target_angle_error
@@ -62,6 +69,8 @@ value_broadcaster:
       - /gimbal/top_yaw/control_torque
       - /gimbal/bottom_yaw/angle
       - /gimbal/bottom_yaw/velocity
+      # 诊断 bottom SMC 用：EKF 估计的云台绝对角速度
+      - /gimbal/bottom_yaw/estimated_velocity
       - /gimbal/bottom_yaw/target_angle_error
       - /gimbal/bottom_yaw/target_angle_velocity
       - /gimbal/bottom_yaw/control_torque
@@ -90,8 +99,9 @@ gimbal_controller:
   ros__parameters:
     shift_control_clamp: 0.0045
 
-    # 首次使能保持当前方向，避免 SetToLevel 把 yaw 目标算到反方向
-    startup_delay_sec: 0.0
+    # 开机先等 TF/IMU 稳定（约 1.5 s），否则首帧目标会被锁存成世界系 +X，
+    # yaw 会去追一个差 180° 的假目标 -> "Top yaw angle is near limit" 刷屏 + 持续转。
+    startup_delay_sec: 1.5
     startup_hold_current: true
 
     upper_limit: -0.28
@@ -111,6 +121,7 @@ gimbal_controller:
 
 dual_yaw_solver:
   ros__parameters:
+    # 线缆已重新理线，恢复为 45°（与比赛配置一致），让 top yaw 能承担更大的份额。
     top_yaw_limit: 0.7854
     spin_angle_bias: 0.0
 
@@ -118,22 +129,26 @@ dual_yaw_solver:
 dual_yaw_controller:
   ros__parameters:
     # top yaw 角度环：误差 -> 期望角速度
-    top_yaw_angle_kp: 6.0
+    # 实验：提高 top 响应（kp 6->12、速度输出 ±1.0->±2.0），让 top 更快吃到自己的份额
+    top_yaw_angle_kp: 12.0
     top_yaw_angle_ki: 0.0
     top_yaw_angle_kd: 0.0
     top_yaw_angle_integral_min: -2.0
     top_yaw_angle_integral_max: 2.0
-    top_yaw_angle_output_min: -1.0
-    top_yaw_angle_output_max: 1.0
+    top_yaw_angle_output_min: -2.0
+    top_yaw_angle_output_max: 2.0
 
     # top yaw 速度环：速度误差 -> 力矩
-    top_yaw_velocity_kp: 0.5
+    # 实验：kp 0.5->1.0、力矩限幅 ±0.25->±0.5（线缆已理线，45° 限位内）
+    top_yaw_velocity_kp: 1.0
     top_yaw_velocity_ki: 0.0
     top_yaw_velocity_kd: 0.0
     top_yaw_velocity_integral_min: -0.5
     top_yaw_velocity_integral_max: 0.5
-    top_yaw_velocity_output_min: -0.25
-    top_yaw_velocity_output_max: 0.25
+    top_yaw_velocity_output_min: -0.5
+    top_yaw_velocity_output_max: 0.5
+    # top 速度反馈一阶低通系数（@1kHz，0.2 ≈ 31Hz 截止），削掉 1 rpm 量化抖动
+    top_yaw_velocity_filter_alpha: 0.2
 
     # bottom yaw SMC：直接输出力矩
     bottom_yaw_smc_c: 3.0
@@ -141,7 +156,7 @@ dual_yaw_controller:
     bottom_yaw_smc_epsilon: 0.3
     bottom_yaw_smc_phi: 0.1
     bottom_yaw_inertia: 0.5
-    bottom_yaw_max_torque: 0.25
+    bottom_yaw_max_torque: 0.8
     bottom_yaw_accel_ff_alpha: 0.3
 
     top_yaw_angle_limit: 0.9
@@ -164,18 +179,32 @@ pitch_angle_err_pid_controller:
 
 pitch_velocity_pid_controller:
   ros__parameters:
-    measurement: /gimbal/pitch/velocity_filtered
+    # 与已修复/验证过的单轴配置一致（IMU 取 x 轴、安装旋转已修正）
+    measurement: /gimbal/pitch/velocity_imu
     setpoint: /gimbal/pitch/control_velocity
     control: /gimbal/pitch/control_torque
+    # 摩擦前馈：按速度指令方向补 ±0.25 N·m（死区 0.02 rad/s）
+    feedforward: /gimbal/pitch/friction_feedforward
     kp: 1.2
     ki: 0.0
-    kd: 0.0
+    kd: 15.0
     integral_min: -2.0
     integral_max: 2.0
-    output_min: -0.5
-    output_max: 0.5
+    # 诊断用安全限幅（比赛为 ±1.5）
+    output_min: -0.8
+    output_max: 0.8
     integral_split_min: -2.0
     integral_split_max: 2.0
+
+
+# 摩擦前馈（测试专用）：指令速度超过死区时，按方向输出恒定力矩。
+pitch_friction_feedforward:
+  ros__parameters:
+    input: /gimbal/pitch/control_velocity
+    output: /gimbal/pitch/friction_feedforward
+    deadband: 0.02
+    torque: 0.25
+    smoothing: 0.1
 
 
 # 只为满足 dual_yaw_solver 的必需输入，速度限幅 0 保证底盘不动

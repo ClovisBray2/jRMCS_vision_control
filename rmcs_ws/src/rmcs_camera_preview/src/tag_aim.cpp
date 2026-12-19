@@ -10,8 +10,10 @@
 
 #include <eigen3/Eigen/Geometry>
 #include <fast_tf/fast_tf.hpp>
+#include <geometry_msgs/msg/vector3_stamped.hpp>
 #include <rclcpp/logging.hpp>
 #include <rclcpp/node.hpp>
+#include <rclcpp/time.hpp>
 #include <rclcpp/node_options.hpp>
 #include <rclcpp/publisher.hpp>
 #include <rclcpp/qos.hpp>
@@ -45,6 +47,7 @@ namespace rmcs {
 ///   max_distance     有效距离上限（米），默认 8.0
 ///   smoothing        方向 EMA 平滑系数 0~1，1 表示不平滑，默认 0.35
 ///   deadband_deg     死区（度），与上次发布方向夹角小于该死区时保持不动，默认 0.3
+///   max_direction_rate_deg  方向变化限速（度/秒），0 表示不限速，默认 0
 ///   release_timeout  多秒收不到标签就放开云台，默认 0.3
 ///   publish_marker   是否发布 /tag_aim/marker，默认 true
 ///   marker_topic     可视化 MarkerArray 话题，默认 /tag_aim/marker
@@ -65,6 +68,9 @@ public:
         smoothing_ = std::clamp(get_parameter_or<double>("smoothing", 0.35), 0.01, 1.0);
         deadband_rad_ = std::max(get_parameter_or<double>("deadband_deg", 0.3), 0.0)
                       * std::numbers::pi / 180.0;
+        max_direction_rate_ =
+            std::max(get_parameter_or<double>("max_direction_rate_deg", 0.0), 0.0)
+            * std::numbers::pi / 180.0;
         release_timeout_ = std::chrono::duration<double>{
             std::max(get_parameter_or<double>("release_timeout", 0.3), 0.0)
         };
@@ -81,6 +87,10 @@ public:
             marker_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>(
                 marker_topic_, rclcpp::QoS{ 1 });
         }
+
+        // 调试：把最终控制方向原样发到 ROS，便于确认垂直分量是否随标签上下变化。
+        direction_debug_pub_ = create_publisher<geometry_msgs::msg::Vector3Stamped>(
+            "/tag_aim/control_direction_debug", rclcpp::QoS{ 1 });
 
         marker_subscription_ = create_subscription<visualization_msgs::msg::MarkerArray>(
             markers_topic_, rclcpp::QoS{ 1 },
@@ -101,10 +111,20 @@ public:
         }
 
         const auto now = std::chrono::steady_clock::now();
-        if (!target || now - target->timestamp > release_timeout_) {
+        double update_dt = std::chrono::duration<double>(now - last_update_time_).count();
+        last_update_time_ = now;
+        if (!(update_dt > 0.0))
+            update_dt = 0.001;
+        update_dt = std::clamp(update_dt, 1e-4, 0.05);
+
+        // 目标年龄用消息里的曝光时间戳（不是收到时间）：晚到/排队的旧帧会立刻判为过期，
+        // 不会把旧位置当成新目标。
+        if (!target
+            || (get_clock()->now() - target->stamp).seconds() > release_timeout_.count()) {
             *should_control_ = false;
             has_last_direction_ = false;
             has_published_ = false;
+            has_target_odom_ = false;
             return;
         }
 
@@ -113,24 +133,37 @@ public:
             *should_control_ = false;
             has_last_direction_ = false;
             has_published_ = false;
+            has_target_odom_ = false;
             return;
         }
 
-        // 标签中心在相机光学系下的位置 -> camera_link（pitch_link 的相机外参帧）
-        // 光学系: x 右, y 下, z 前；camera_link: x 前, y 左, z 上。
-        static const Eigen::Matrix3d kOpticalToCameraLink =
-            (Eigen::Matrix3d() << 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0).finished();
-        const Eigen::Vector3d p_camera_link = kOpticalToCameraLink * target->position_optical;
+        // 每帧新检测只换算一次到 odom_imu 并缓存。
+        // 反例：若每拍都用"相机系下的旧目标 + 当前 TF"重算，云台转动会让目标跟着转，
+        // 云台越快目标越偏，形成正反馈（甩飞）。缓存 odom 点后目标在世界系静止。
+        if (!has_target_odom_ || target->stamp != target_odom_stamp_) {
+            // 标签中心在相机光学系下的位置 -> camera_link（pitch_link 的相机外参帧）
+            // 光学系: x 右, y 下, z 前；camera_link: x 前, y 左, z 上。
+            static const Eigen::Matrix3d kOpticalToCameraLink =
+                (Eigen::Matrix3d() << 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, -1.0, 0.0)
+                    .finished();
+            const Eigen::Vector3d p_camera_link =
+                kOpticalToCameraLink * target->position_optical;
+
+            using namespace rmcs_description;
+            const auto p_target_odom =
+                fast_tf::cast<OdomImu>(CameraLink::Position{ p_camera_link }, *tf_);
+            target_odom_ = *p_target_odom;
+            target_odom_stamp_ = target->stamp;
+            has_target_odom_ = true;
+        }
 
         // 世界系（odom_imu）下：枪口指向标签的方向 = 标签位置 - 枪口原点位置。
         // 用枪口而不是相机原点，消除相机相对枪口 / pitch 轴的安装平移带来的固定偏角。
         using namespace rmcs_description;
-        const auto p_target_odom =
-            fast_tf::cast<OdomImu>(CameraLink::Position{ p_camera_link }, *tf_);
         const auto p_muzzle_odom =
             fast_tf::cast<OdomImu>(MuzzleLink::Position{ Eigen::Vector3d::Zero() }, *tf_);
 
-        Eigen::Vector3d direction = *p_target_odom - *p_muzzle_odom;
+        Eigen::Vector3d direction = target_odom_ - *p_muzzle_odom;
         const double norm = direction.norm();
         if (!std::isfinite(norm) || norm < 1e-6) {
             *should_control_ = false;
@@ -146,20 +179,46 @@ public:
         has_last_direction_ = true;
 
         // 死区：与上次发布方向的夹角很小时保持上次方向，避免云台在图像中心附近来回蹭。
+        Eigen::Vector3d limited_direction = direction;
         const auto published_angle =
             std::acos(std::clamp(last_published_.dot(direction), -1.0, 1.0));
-        if (has_published_ && published_angle < deadband_rad_) {
-            *control_direction_ = last_published_;
-        } else {
-            last_published_ = direction;
-            has_published_ = true;
-            *control_direction_ = direction;
+        if (has_published_ && published_angle < deadband_rad_)
+            limited_direction = last_published_;
+
+        // 方向跳变限幅：ArUco 单标记近距离会出现位姿翻转/抖动，单帧方向可能跳十几度。
+        // 超过 max_direction_rate_ 的变化按斜坡走，避免云台被一次错误位姿甩出去。
+        if (has_published_ && max_direction_rate_ > 0.0) {
+            const auto target_angle =
+                std::acos(std::clamp(last_published_.dot(limited_direction), -1.0, 1.0));
+            const double max_step = max_direction_rate_ * update_dt;
+            if (target_angle > max_step && target_angle > 1e-9) {
+                const double t = max_step / target_angle;
+                limited_direction =
+                    (last_published_ * (1.0 - t) + limited_direction * t).normalized();
+            }
         }
+
+        last_published_ = limited_direction;
+        has_published_ = true;
+        *control_direction_ = limited_direction;
         *should_control_ = true;
+
+        // 调试方向（约 50Hz）：z 分量应随标签上下移动而变化。
+        if (const auto now_debug = std::chrono::steady_clock::now();
+            now_debug - last_direction_debug_time_ >= std::chrono::milliseconds{ 20 }) {
+            last_direction_debug_time_ = now_debug;
+            geometry_msgs::msg::Vector3Stamped msg;
+            msg.header.stamp = get_clock()->now();
+            msg.header.frame_id = "odom_imu";
+            msg.vector.x = (*control_direction_).x();
+            msg.vector.y = (*control_direction_).y();
+            msg.vector.z = (*control_direction_).z();
+            direction_debug_pub_->publish(msg);
+        }
 
         if (marker_pub_ && now - last_marker_time_ >= std::chrono::milliseconds{ 100 }) {
             last_marker_time_ = now;
-            publish_marker(*p_target_odom, target->distance);
+            publish_marker(target_odom_, target->distance);
         }
     }
 
@@ -167,10 +226,19 @@ private:
     struct Target {
         Eigen::Vector3d position_optical{ Eigen::Vector3d::Zero() };
         double distance = 0.0;
-        std::chrono::steady_clock::time_point timestamp{};
+        rclcpp::Time stamp{ 0, 0, RCL_ROS_TIME };
     };
 
     void on_markers(const visualization_msgs::msg::MarkerArray& msg) {
+        // 使用消息里的曝光时间戳（tag_detect 从图像 header 复制到每个 marker）。
+        // 没有有效时间戳时退回当前时间。
+        rclcpp::Time stamp = now();
+        if (!msg.markers.empty()) {
+            const auto& header_stamp = msg.markers.front().header.stamp;
+            if (header_stamp.sec != 0 || header_stamp.nanosec != 0)
+                stamp = rclcpp::Time{ header_stamp };
+        }
+
         std::optional<Target> best;
         for (const auto& marker : msg.markers) {
             if (marker.ns != "tag" || marker.type != visualization_msgs::msg::Marker::CUBE)
@@ -194,12 +262,18 @@ private:
             }
 
             if (!best || distance < best->distance) {
-                best = Target{ position, distance, std::chrono::steady_clock::now() };
+                best = Target{ position, distance, stamp };
             }
         }
 
+        // 只有本帧找到有效标签才更新目标。
+        // 单帧漏检（或只误检到 id=17/22 等非目标标签）时保留上一帧的有效目标，
+        // 由 release_timeout 统一决定何时放手；否则 should_control 会在一次漏检时
+        // 立刻变 false，云台就在"放手/接管"之间反复跳，表现为跟随一顿一顿。
         std::lock_guard lock{ mutex_ };
-        target_ = best;
+        // 只接受比当前目标更新的帧：晚到的旧帧不能覆盖新结果。
+        if (best && (!target_ || best->stamp >= target_->stamp))
+            target_ = best;
     }
 
     void publish_marker(const Eigen::Vector3d& position, double distance) {
@@ -254,6 +328,8 @@ private:
     double max_distance_ = 8.0;
     double smoothing_ = 0.35;
     double deadband_rad_ = 0.3 * std::numbers::pi / 180.0;
+    double max_direction_rate_ = 0.0;
+    std::chrono::steady_clock::time_point last_update_time_{};
     std::chrono::duration<double> release_timeout_ { 0.3 };
     bool publish_marker_ = true;
     std::string marker_topic_ = "/tag_aim/marker";
@@ -265,6 +341,8 @@ private:
     rmcs_executor::Component::OutputInterface<Eigen::Vector3d> control_direction_;
 
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::Vector3Stamped>::SharedPtr direction_debug_pub_;
+    std::chrono::steady_clock::time_point last_direction_debug_time_{};
     rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr marker_subscription_;
 
     std::mutex mutex_;
@@ -273,6 +351,11 @@ private:
     bool has_last_direction_ = false;
     Eigen::Vector3d last_direction_{ Eigen::Vector3d::UnitX() };
     bool has_published_ = false;
+    // 目标点在 odom_imu 下的缓存（每次新检测更新一次），避免逐拍用当前 TF
+    // 重算旧相机系目标导致云台转动时目标漂移。
+    bool has_target_odom_ = false;
+    Eigen::Vector3d target_odom_{ Eigen::Vector3d::Zero() };
+    rclcpp::Time target_odom_stamp_{ 0, 0, RCL_ROS_TIME };
     Eigen::Vector3d last_published_{ Eigen::Vector3d::UnitX() };
     std::chrono::steady_clock::time_point last_marker_time_{};
 };

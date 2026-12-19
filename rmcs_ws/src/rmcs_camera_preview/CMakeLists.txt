@@ -22,6 +22,7 @@ add_library(
     SHARED
     src/camera_preview.cpp
     src/tag_aim.cpp
+    src/tag_fire_controller.cpp
 )
 target_include_directories(
     rmcs_camera_preview_component
